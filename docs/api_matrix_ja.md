@@ -28,7 +28,7 @@
 | `SetProcessAffinityMask` | PID | 不一致時 (1回) | 小 | プロセス実行許可コアマスクの変更 |
 | `GetPriorityClass` | PID | PID単位 (1回) | 極小 | プロセス優先度クラスの実測取得 |
 | `SetPriorityClass` | PID | 不一致時 (1回) | 小 | プロセス優先度クラスの設定 |
-| `SetProcessPriorityBoost` | PID | 初回/解除 (1回) | 極小 | `audiodg` の動的優先度ブースト無効化・復元 |
+| `SetProcessPriorityBoost` | PID | 初回/解除 (1回) | 極小 | `Type 0`（`audiodg` / `lsass`）の動的優先度ブースト無効化・復元 |
 | `QueryFullProcessImageNameA` | PID | 初回 1回のみ | 小 | EXEパス取得（Chromium 初回判定用） |
 | `NtQueryInformationProcess` | 子PID | 未特定時のみ | 小 | PEB 取得（Chromium 子プロセス特定用） |
 | `NtSuspendProcess / Resume` | PID | 手動時 (1回) | 小 | `audiodg.exe` プロセス全体の一時停止 |
@@ -37,14 +37,14 @@
 - **`CreateToolhelp32Snapshot` + `Process32First / Next`**: 全監視ルールが起動中（`Type 2` の `audioServicePid != 0` を含む）かつ `UnlistedMask=0` かつ強制再スキャン要求なし時は **0回（スキップ）**。`PID <= 4` は除外し、登録済 PID の死亡検出やルール変更・手動復帰時は次ターン即再取得する。
 - **`NtQuerySystemInformation` (`SystemProcessInformation = 5`)**: カーネルの `WaitReason`・`ContextSwitches` 取得や PPL 制限下の代替列挙のため **OS 全域の全プロセス・全スレッド情報** を 1 回でダンプ取得し、対象 PID のスレッド情報を一括抽出する。通常環境では 1・2 のみに限定し（`Type 1, 2, 3, 5` と `RoonAppliance.exe` では **生涯 0回**）、PPL 制限環境のみ 3 が発火する：
   1. **`RAATServer.exe`（`Type 4`）**: オーディオスレッド未特定時のみ 3.0 秒に 1 回（`INI × 6`）呼び出して `WaitReason == 4` を探索し、特定・隔離後は **0回**。
-  2. **`audiodg.exe`（`Type 0`）`Dyn Pri` 取得**: 初回検出時・優先度変更時の **0秒後＋約3秒後（計2回）** のみ `ContextSwitches` 最上位スレッドの `Dyn Pri` を取得（定常 **0回**）。
+  2. **`Type 0`（`audiodg.exe` / `lsass.exe`）`Dyn Pri` 取得および `lsass` `❚❚` 特定**: 初回検出時・優先度変更時の **0秒後＋約3秒後（計2回）** のみ `ContextSwitches` 最上位スレッドの `Dyn Pri` を取得し（定常 **0回**）、`lsass.exe` の `❚❚` 押下時のみ最上位 TID 特定に 1 回使用する。
   3. **PPL 保護プロセスでのスレッド列挙フォールバック**: `OpenProcess(PROCESS_QUERY_INFORMATION)` が拒否されて `NtGetNextThread` で列挙できない対象（PPL 保護下の `audiodg.exe` 等）のみ、`WalkSystemProcessThreads` で全 TID を取得する。
 - **`GetExitCodeProcess`**: カーネル `EPROCESS` の終了コード参照のみで数ナノ秒で完了し、毎ターンのスナップショットを代替する。対象は **`m_config.rules` に登録された稼働 `PID > 4` のみ**（数個）に限定し、未登録アプリやシステムプロセスの終了で不要な `SNAPPROCESS` を誘発しない。
 - **`SetProcessInformation` (`ProcessPowerThrottling = 4`)**: 新規 PID 検出時の初回 1 回のみ発行（定常 **0回**）。
  カーネルの自動継承機構により、親プロセスの HighQoS（1ms タイマー維持・速度制限解除）が配下の全スレッドへ恒久波及する。
 - **`SetProcessAffinityMask` / `SetPriorityClass`**: 事前に `Get` で現在値と照合し、不一致時のみ発行する（例外として `Type 2` の非音声子 PID 初回退避のみ `Get` なしで `SetProcessAffinityMask` を 1 回発行）。
  Col 3 が非アタッチ（淡緑背景）の時は `SetPriorityClass` は **0回**。
-- **`SetProcessPriorityBoost`**: `AppType: 0`（`audiodg.exe`）専用。新規 PID 検出時に HighQoS（`SetProcessInformation`）と同じタイミングで初回 1 回のみ `bDisablePriorityBoost = TRUE` を発行し（優先度アタッチ有無にかかわらず適用・定常 **0回**、カーネル継承により新規生成スレッドへも自動波及）、Bypass・削除・終了/再起動時の標準復元（`RestoreAudioDgProcessLocked`）時のみ `FALSE` で復元する（`Type 1〜5` では通常コア上のフィーダー・UI スレッドにおいて CPU 飢餓（スターベーション）を防ぐ OS の動的優先度ブースト（I/O 完了時や長時間待機時の優先度引き上げ）を維持するためプロセス単位では発行しない）。
+- **`SetProcessPriorityBoost`**: `AppType: 0`（`audiodg.exe` / `lsass.exe`）専用。新規 PID 検出時に HighQoS（`SetProcessInformation`）と同じタイミングで初回 1 回のみ `bDisablePriorityBoost = TRUE` を発行し（優先度アタッチ有無にかかわらず適用・定常 **0回**、カーネル継承により新規生成スレッドへも自動波及）、Bypass・削除・終了/再起動時の標準復元（`RestoreAudioDgProcessLocked`）時のみ `FALSE` で復元する（`Type 1〜5` では通常コア上のフィーダー・UI スレッドにおいて CPU 飢餓（スターベーション）を防ぐ OS の動的優先度ブースト（I/O 完了時や長時間待機時の優先度引き上げ）を維持するためプロセス単位では発行しない）。
 
 ---
 
@@ -117,7 +117,7 @@
 | `INI × 6` | 3.0 秒毎 | `Type 4` (`RAATServer`) | 未特定時の `WaitReason == 4` 探索 |
 | `INI × 3` | 1.5 秒間 | `Type 1, 3, 4, 5` | スレッド特定直後 3 ターンの即応確認 |
 | `INI × 1` | 500ms 毎 | 全 Type 共通 | 稼働 PID の死活確認 (`GetExitCode`) |
-| `INI × 1` | 500ms 毎 | `Type 0` (`audiodg`) | 常時監視（新規生成 TID の即時捕捉） |
+| `INI × 1` | 500ms 毎 | `Type 0` (`audiodg` / `lsass`) | 常時監視（新規生成 TID の即時捕捉） |
 | `INI × 1` | 500ms 毎 | `Type 2` (Chromium) | `Step 2` 無音待機・再生維持 |
 | `INI × 1` | 500ms 毎 | `Type 1, 3, 4, 5` | 初回 2 秒 `Searching...` 探索（`Type 4` 常時） |
 | `INI / 4` | 125ms 毎 | `Type 2` (Chromium) | `Step 3` 高速サンプリング（3回計測） |
@@ -227,7 +227,7 @@
 | `SetThreadPriorityBoost` | - | - | ▲ 差分 | ▲ 特定時1回 | ▲ 特定時1回 |
 
 - **全 Type 死活確認（`!shouldScanProcesses` 時）**: `OpenProcess(QUERY_LIMITED)` + `GetExitCodeProcess` + `CloseHandle` は **`m_config.rules` に登録済の稼働 `PID > 4` のみ**に限定して実行し、`SNAPPROCESS` 実行ターンは **0回**。
-- **`Type 0` (`audiodg.exe`)**: 既存 TID は `m_audioDgAppliedTids` でスキップされるため新規 TID がない限り `OpenThread` は **0回**（Col 2 非アタッチ時は新規出現時も優先度 API **0回**）。環境の PPL 保護で `OpenProcess(PROCESS_QUERY_INFORMATION)` が拒否された場合は、`NtGetNextThread` の代わりに `NtQuerySystemInformation(5)` による TID 一括取得へフォールバックする。
+- **`Type 0` (`audiodg.exe` / `lsass.exe`)**: 既存 TID は `m_audioDgAppliedTids` でスキップされるため新規 TID がない限り `OpenThread` は **0回**（Col 2 非アタッチ時は新規出現時も優先度 API **0回**。`lsass.exe` のみ初回優先度変更前に TID ごとに 1 回だけ `GetThreadPriority` で元優先度を記録）。環境の PPL 保護で `OpenProcess(PROCESS_QUERY_INFORMATION)` が拒否された場合は、`NtGetNextThread` の代わりに `NtQuerySystemInformation(5)` による TID 一括取得へフォールバックする。
 - **`Type 2` (`Step 2`)**: `flag == 1`（親制御スレッド）と `alreadyEvacuated` 一致の退避済スレッドは事前キャッシュ照合のみでスキップし、`OpenThread` / `QueryThreadCycleTime` は **0回**（`flag = 0` 候補と `flag = 2` 確定のみ開く）。
 - **`Type 1, 3, 4, 5` の探索と休眠・例外**:
   - 特定完了後は 3.3（3 ターン猶予）を経て 3.2（`INI × 6`）へ移るため、この `INI × 1` 表の欄は **0回** になる。
@@ -270,7 +270,7 @@
 | Priority Boost 無効化 | `Type 0` / `Type 1〜5` | `SetProcessPriorityBoost` / `SetThreadPriorityBoost` | 初回PID検出 / 隔離適用時 1回のみ |
 | 初回 `AppType` 判定時 | 未判定アプリ | `QueryFullProcessImageNameA` | 初回 1回のみ |
 | Chromium 親制御退避 | `Type 2` | `QueryThreadCycleTime` + `SetAffinity` | 初回 1回のみ |
-| 実測 `Dyn Pri` 取得 | `Type 0` (`audiodg`) | `NtQuerySystemInformation` (`CtxSw` 1位) | 0秒 + 約3秒後の 2回 |
+| 実測 `Dyn Pri` 取得 | `Type 0` (`audiodg` / `lsass`) | `NtQuerySystemInformation` (`CtxSw` 1位) | 0秒 + 約3秒後の 2回 |
 | 実測 `Dyn Pri` 取得 | `Type 1〜5` | `NtQueryThread` + `GetThreadPriority` | 0秒 + 約3秒後の 2回 |
 | ピッカー優先度変更 | 全 `Type 0〜5` | `SetPriorityClass` / `SetThreadPriority` / `NtSet` | 操作時 1回のみ |
 | ピッカー非アタッチ復帰 | 全 `Type 0〜5` | *(発行なし：OS優先度を維持し監視解除)* | 0回 |
@@ -279,6 +279,6 @@
 | Col 4 (`❚❚`) 停止・再開 | `Type 1〜5` | `SuspendThread` / `ResumeThread` | 操作時 1回のみ |
 | `Type 0` 解除・終了時 | `Type 0` (`audiodg` / `lsass`) | 全コア復元 + Boost有効 + 優先度復元（`audiodg`: `NORMAL`/`+2`、`lsass`: 記録値） | 解除・終了時 1回のみ |
 
-- **`Ctrl` + 終了・再起動時の `audiodg.exe` 非復元**: メイン画面の `[Exit]` ボタンおよびタスクトレイの `Exit` / `Restart` / `Restart as Administrator` を `Ctrl` キー押下中に実行した場合は、`RestoreAudioDgProcessLocked` をスキップして現在のコア・優先度設定を維持する。
+- **`Ctrl` + 終了・再起動時の `Type 0`（`audiodg.exe` / `lsass.exe`）非復元**: メイン画面の `[Exit]` ボタンおよびタスクトレイの `Exit` / `Restart` / `Restart as Administrator` を `Ctrl` キー押下中に実行した場合は、`RestoreAudioDgProcessLocked` をスキップして現在のコア・優先度設定を維持する（サスペンド中スレッドの再開のみ実行）。
 - **`Type 1, 3, 4, 5` の 2 回目 `Dyn Pri` 取得**: 3.0 秒経過後の次回 `INI × 6` ターン（特定から約 3.0〜4.5 秒後）に実行される。
   またピッカー等で優先度設定を変更した時も、実測値再確認のため同 2 段階取得が再トリガされる。

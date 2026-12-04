@@ -27,7 +27,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `SetProcessAffinityMask` | PID | On Mismatch (1) | Low | Update process execution core affinity mask |
 | `GetPriorityClass` | PID | Per-PID (1) | Tiny | Query current process priority class |
 | `SetPriorityClass` | PID | On Mismatch (1) | Low | Apply configured process priority class |
-| `SetProcessPriorityBoost` | PID | Once / Restore (1) | Tiny | Disable/restore dynamic boost on `audiodg` |
+| `SetProcessPriorityBoost` | PID | Once / Restore (1) | Tiny | Disable/restore dynamic boost on `Type 0` (`audiodg` / `lsass`) |
 | `QueryFullProcessImageNameA` | PID | Once (Initial) | Low | Resolve EXE path for initial Chromium check |
 | `NtQueryInformationProcess` | Child | Unresolved Only | Low | Read PEB to locate Chromium AudioService PID |
 | `NtSuspendProcess / Resume` | PID | Manual Only (1) | Low | Suspend/resume entire `audiodg.exe` process |
@@ -36,12 +36,12 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 - **`CreateToolhelp32Snapshot` + `Process32First / Next`**: **0 calls (skipped)** when all rules are running (including `Type 2` with `audioServicePid != 0`), `UnlistedMask == 0`, and no forced rescan is requested. Excludes `PID <= 4`; triggers immediate rescan on rule termination, rule update, or manual restore.
 - **`NtQuerySystemInformation` (`SystemProcessInformation = 5`)**: Dumps OS-wide process/thread data to retrieve `WaitReason` and `ContextSwitches` (unavailable via `NtQueryInformationThread`) or act as PPL fallback. In standard environments it runs only in cases 1 & 2 below (**0 lifetime calls** for `Type 1, 2, 3, 5` and `RoonAppliance.exe`), and case 3 triggers only under PPL access restriction:
   1. **`RAATServer.exe` (`Type 4`)**: Polls once every 3.0s (`INI × 6`) only while unresolved to find `WaitReason == 4` (**0 calls** once isolated).
-  2. **`audiodg.exe` (`Type 0`) `Dyn Pri`**: Called twice (`0s + ~3s`) on initial detection or priority change to query `Dyn Pri` of the top `ContextSwitches` thread (**0 calls** in steady state).
+  2. **`Type 0` (`audiodg.exe` / `lsass.exe`) `Dyn Pri` & `lsass` `❚❚` Lookup**: Called twice (`0s + ~3s`) on initial detection or priority change to query `Dyn Pri` of the top `ContextSwitches` thread (**0 calls** in steady state), plus once per `❚❚` click on `lsass.exe` to locate the top TID.
   3. **PPL-Protected Thread Enumeration Fallback**: If `OpenProcess(PROCESS_QUERY_INFORMATION)` is denied and `NtGetNextThread` fails (e.g., PPL-restricted `audiodg.exe`), falls back to `WalkSystemProcessThreads` to enumerate TIDs.
 - **`GetExitCodeProcess`**: Reads the kernel `EPROCESS` exit code directly instead of taking per-turn snapshots. Restricted strictly to running `PID > 4` entries registered in `m_config.rules`, preventing unrelated app or system exits from triggering `SNAPPROCESS`.
 - **`SetProcessInformation` (`ProcessPowerThrottling = 4`)**: Issued once on initial PID detection (**0 calls** in steady state). Kernel inheritance propagates HighQoS (1ms timer resolution, no throttling) to all child threads.
 - **`SetProcessAffinityMask` / `SetPriorityClass`**: Compares against `Get` first and issues `Set` only on mismatch (exception: initial evacuation of `Type 2` non-audio child PIDs calls `SetProcessAffinityMask` once without `Get`). `SetPriorityClass` is **0 calls** when Col 3 is unattached (light green).
-- **`SetProcessPriorityBoost`**: Restricted to `AppType: 0` (`audiodg.exe`). When Col 2 or Col 3 is attached, issues `bDisablePriorityBoost = TRUE` once per PID (**0 calls** in steady state; inherited automatically by newly spawned threads), and restores `FALSE` only during `RestoreAudioDgProcessLocked` (Bypass, removal, exit/restart) or explicit `Normal (0)` reset. Never called at the process level for `Type 1..5` so normal-core feeder and UI threads retain OS starvation-rescue and I/O boosts.
+- **`SetProcessPriorityBoost`**: Restricted to `AppType: 0` (`audiodg.exe` / `lsass.exe`). Upon new PID detection alongside HighQoS, issues `bDisablePriorityBoost = TRUE` once per PID regardless of priority attach state (**0 calls** in steady state; inherited automatically by newly spawned threads), and restores `FALSE` only during `RestoreAudioDgProcessLocked` (Bypass, removal, exit/restart). Never called at the process level for `Type 1..5` so normal-core feeder and UI threads retain OS starvation-rescue and I/O boosts.
 
 ---
 
@@ -110,7 +110,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `INI × 6` | Every 3.0s | `Type 4` (`RAATServer`) | `WaitReason == 4` search while unresolved |
 | `INI × 3` | For 1.5s | `Type 1, 3, 4, 5` | 3-tick fast verify right after identification |
 | `INI × 1` | Every 500ms | All Types | Registered PID liveness (`GetExitCodeProcess`) |
-| `INI × 1` | Every 500ms | `Type 0` (`audiodg`) | Continuous monitoring (catch new TIDs fast) |
+| `INI × 1` | Every 500ms | `Type 0` (`audiodg` / `lsass`) | Continuous monitoring (catch new TIDs fast) |
 | `INI × 1` | Every 500ms | `Type 2` (Chromium) | `Step 2` silence standby / playback maintain |
 | `INI × 1` | Every 500ms | `Type 1, 3, 4, 5` | Initial 2s `Searching...` (`Type 4` continuous) |
 | `INI / 4` | Every 125ms | `Type 2` (Chromium) | `Step 3` high-speed sampling (3 iterations) |
@@ -217,7 +217,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `SetThreadPriorityBoost` | - | - | ▲ Diff | ▲ 1x Match | ▲ 1x Match |
 
 - **Liveness Pass (`!shouldScanProcesses`)**: `OpenProcess(QUERY_LIMITED)` + `GetExitCodeProcess` + `CloseHandle` run strictly on active `PID > 4` entries in `m_config.rules` (**0 calls** on ticks running `SNAPPROCESS`).
-- **`Type 0` (`audiodg.exe`)**: Existing TIDs are skipped via `m_audioDgAppliedTids`, keeping `OpenThread` at **0 calls** unless new TIDs appear (and Col 2 unattached keeps priority APIs at **0 calls** even on new TIDs). Where PPL blocks `OpenProcess(PROCESS_QUERY_INFORMATION)`, enumeration falls back to `NtQuerySystemInformation(5)`.
+- **`Type 0` (`audiodg.exe` / `lsass.exe`)**: Existing TIDs are skipped via `m_audioDgAppliedTids`, keeping `OpenThread` at **0 calls** unless new TIDs appear (Col 2 unattached keeps priority APIs at **0 calls** even on new TIDs; for `lsass.exe` only, `GetThreadPriority` records each TID's original priority once prior to first modification). Where PPL blocks `OpenProcess(PROCESS_QUERY_INFORMATION)`, enumeration falls back to `NtQuerySystemInformation(5)`.
 - **`Type 2` (`Step 2`)**: `flag == 1` (parent dispatch) and cache-matched `alreadyEvacuated` threads are skipped prior to `OpenThread`, keeping `OpenThread` and `QueryThreadCycleTime` at **0 calls** except for active `flag = 0` candidates and `flag = 2`.
 - **`Type 1, 3, 4, 5` Search, Sleep & Exceptions**:
   - Once identified, they transition through 3.3 (3 ticks) into 3.2 (`INI × 6`), dropping all per-type columns above to **0 calls**.
@@ -257,7 +257,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | Priority Boost Disable | `Type 0` / `Type 1..5` | `SetProcessPriorityBoost` / `SetThreadPriorityBoost` | Once on 1st PID / Isolation |
 | Initial `AppType` Probe | Unclassified | `QueryFullProcessImageNameA` | Once on 1st Detect |
 | Chromium Parent Evict | `Type 2` | `QueryThreadCycleTime` + `SetAffinity` | Once on 1st Detect |
-| Actual `Dyn Pri` Check | `Type 0` (`audiodg`) | `NtQuerySystemInformation` (Top `CtxSw`) | Twice (0s + ~3s) |
+| Actual `Dyn Pri` Check | `Type 0` (`audiodg` / `lsass`) | `NtQuerySystemInformation` (Top `CtxSw`) | Twice (0s + ~3s) |
 | Actual `Dyn Pri` Check | `Type 1..5` | `NtQueryThread` + `GetThreadPriority` | Twice (0s + ~3s) |
 | Picker Priority Change | All `Type 0..5` | `SetPriorityClass` / `SetThreadPriority` / `NtSet` | Once per Action |
 | Picker Unattach Reset | All `Type 0..5` | *(None: preserves OS priority, stops tracking)* | 0 calls |
@@ -266,6 +266,6 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | Col 4 (`❚❚`) Suspend/Resume | `Type 1..5` | `SuspendThread` / `ResumeThread` | Once per Action |
 | `Type 0` Release / Exit | `Type 0` (`audiodg` / `lsass`) | Restore All Cores + Boost ON + Restore Priority (`audiodg`: `NORMAL`/`+2`, `lsass`: recorded) | Once on Release/Exit |
 
-- **Skipping `audiodg.exe` Restore via `Ctrl` + Exit/Restart**: Holding `Ctrl` while invoking **`[Exit]`** or tray **`Exit`** / **`Restart`** / **`Restart as Administrator`** skips `RestoreAudioDgProcessLocked` and preserves active cores and priorities.
+- **Skipping `Type 0` (`audiodg.exe` / `lsass.exe`) Restore via `Ctrl` + Exit/Restart**: Holding `Ctrl` while invoking **`[Exit]`** or tray **`Exit`** / **`Restart`** / **`Restart as Administrator`** skips `RestoreAudioDgProcessLocked` and preserves active cores and priorities (suspended threads are still resumed).
 - **2nd `Dyn Pri` Check for `Type 1, 3, 4, 5`**: Executes on the first `INI × 6` tick after 3.0s elapse (roughly 3.0-4.5s post-identification). Changing priority settings via picker also re-triggers this 2-stage check.
 
