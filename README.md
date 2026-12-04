@@ -63,6 +63,8 @@ ATI inspects threads within registered processes using the following detection m
 ### 4. Application-Specific Profiles
 - **Windows Audio Engine (`audiodg.exe`)**:
   - Because internal threads change dynamically, ATI applies the dedicated audio core mask, process priority class, and HighQoS to the entire process (PID), enforcing designated thread priority across all active TIDs (requires Administrator mode due to `LOCAL SERVICE` privilege).
+- **Local Security Authority (`lsass.exe`)**:
+  - Based on the original idea shared in [Boost your SQ - kill lsass.exe! (JPLAY Forum)](https://jplay.eu/forum/index.php?/topic/6358-boost-your-sq-kill-lsassexe/)—which terminated `lsass.exe`—ATI instead attaches to the running `lsass.exe` process, evicts it away from dedicated audio CPU# cores, and lowers its priority (requires Administrator mode and disabling Windows LSA Protection).
 - **Chromium Browsers**:
   - Automatically identifies the dedicated Audio Service utility process and isolates its playback thread.
 - **Voicemeeter**:
@@ -112,6 +114,12 @@ To maximize the benefits of ATI, we strongly recommend preparing **dedicated CPU
 ### 4. Tips (Application-Specific Configuration & Troubleshooting)
 - **`audiodg.exe` (Windows Audio Engine)**:
   - With MMCSS `Tasks\Audio` disabled (`"Dummy"`) and ATI running as Administrator, assigning a dedicated core (e.g., `#3`) and locking thread priority to **`Idle 1`** is a widely used baseline.
+- **`lsass.exe` (Attaching & Evicting Local Security Authority)**:
+  - **Original Credit & Control Method**: This concept was not originated by ATI's author; it comes from [Boost your SQ - kill lsass.exe! (JPLAY Forum)](https://jplay.eu/forum/index.php?/topic/6358-boost-your-sq-kill-lsassexe/). Whereas the original method terminates `lsass.exe`, ATI attaches to `lsass.exe` (`AppType: 0`), assigns **non-audio cores** (e.g., `#0,1`) in Col 8 (`Audio`) to evict it off dedicated audio CPU# cores, and lowers its priority (e.g., `Idle 1`; Col 4 `❚❚` suspends only the single thread with the highest cumulative context switches).
+  - **Steps to Attach (Resolving `Need Admin`)**: On Windows 11, LSA protection (PPL) is enabled by default, causing `lsass.exe` to show `Need Admin` even when ATI runs as Administrator.
+    1. **Registry Check**: Run `reg query HKLM\SYSTEM\CurrentControlSet\Control\Lsa /v RunAsPPL` (and `RunAsPPLBoot`); `0x1` / `0x2` (or System Event Log `Wininit` ID `12`) indicates PPL is active.
+    2. **Disable via Windows Security UI**: Open *Windows Security -> Device security -> Core isolation*, turn **Local Security Authority protection** **Off**, and restart Windows.
+    3. **If It Reverts to "On" After Reboot**: Set *Configure LSASS to run as a protected process* to **Disabled** in `gpedit.msc` (*Computer Configuration -> Administrative Templates -> System -> Local Security Authority*), verify `RunAsPPL` / `RunAsPPLBoot` under `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` (and `RunAsPPL` under `HKLM\SOFTWARE\Policies\Microsoft\Windows\System` if present) are set to `0`, and restart Windows (see [docs/spec.md](docs/spec.md) Section 3 for details and cautions).
 - **Chromium Browsers (Vivaldi / Chrome / Edge, etc.)**:
   - For YouTube and web audio playback, setting the Audio Service process to **`Idle`** class and locking the audio thread to **`Fixed 11`** (just above its default startup priority of `9–10`) provides stable playback.
 - **Roon**:

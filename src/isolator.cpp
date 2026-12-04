@@ -832,6 +832,9 @@ void ThreadIsolator::Initialize(const GlobalConfig &config) {
   m_highQosAppliedPids.clear();
   m_audioDgAppliedTids.clear();
   m_audioDgLastPrio.clear();
+  m_lsassType0Pids.clear();
+  m_lsassOrigPrioClass.clear();
+  m_lsassOrigThreadPrio.clear();
   m_cachedProcessTids.clear();
   m_lastProcessThreadCount.clear();
 }
@@ -880,8 +883,9 @@ void ThreadIsolator::RemoveRule(size_t index) {
   if (index < m_config.rules.size()) {
     auto &rule = m_config.rules[index];
     ResumeAudioThreadIfSuspended(rule);
-    if (IsAudioDgProcess(rule.processName)) {
-      RestoreAudioDgProcessLocked(rule.activePid);
+    if (IsType0Process(rule.processName)) {
+      RestoreAudioDgProcessLocked(rule.activePid,
+                                  IsLsassProcess(rule.processName));
     }
     if (rule.activePid != 0) {
       m_cachedProcessTids.erase(rule.activePid);
@@ -936,13 +940,17 @@ void ThreadIsolator::UpdateRule(size_t index, const ProcessRule &rule) {
           CloseHandle(hProc);
 
           // Col 3 変更直後: Fixed 指定スロットには無条件で NtSetInformationThread を再適用
-          if (IsAudioDgProcess(norm.processName)) {
+          if (IsType0Process(norm.processName)) {
+            const bool isLsass = IsLsassProcess(norm.processName);
             int p0 = norm.GetSlotPriority(0);
             if (IsFixedThreadPriority(p0)) {
               int absPrio = DecodeFixedThreadPriority(p0);
               auto itDg = m_audioDgAppliedTids.find(targetPid);
               if (itDg != m_audioDgAppliedTids.end()) {
                 for (DWORD tid : itDg->second) {
+                  if (isLsass) {
+                    RecordLsassOrigThreadPrioLocked(targetPid, tid);
+                  }
                   HANDLE hTh = OpenThread(
                       THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE,
                       tid);
@@ -1090,8 +1098,9 @@ void ThreadIsolator::ToggleProcessBypass(size_t index, size_t slot) {
     rule.wasHalfAutoPromoted = false;
     if (rule.isBypassed) {
       ResumeAudioThreadIfSuspended(rule);
-      if (IsAudioDgProcess(rule.processName)) {
-        RestoreAudioDgProcessLocked(rule.activePid);
+      if (IsType0Process(rule.processName)) {
+        RestoreAudioDgProcessLocked(rule.activePid,
+                                    IsLsassProcess(rule.processName));
       }
       rule.isAudioIsolated = false;
       rule.hasIntruderThreads = false;
@@ -1242,6 +1251,62 @@ bool ThreadIsolator::ToggleSuspendAudioThread(size_t index, DWORD tid) {
     return true;
   }
 
+  // lsass.exe 専用: 累計 ContextSwitches 最上位スレッド 1 本のみを
+  // SuspendThread / ResumeThread で一時停止・再開
+  if (IsLsassProcess(rule.processName)) {
+    if (rule.activePid == 0)
+      return false;
+    if (!rule.suspendedAudioTids.empty()) {
+      ResumeAudioThreadIfSuspended(rule);
+      LogDebug("Resumed lsass.exe top ContextSwitches thread (ResumeThread)");
+      return true;
+    }
+    DWORD bestTid = 0;
+    ULONG bestCtxSw = 0;
+    bool foundAny = false;
+    WalkSystemProcessThreads(
+        rule.activePid,
+        [&](DWORD curTid, const SYSTEM_THREAD_INFORMATION_RAW &th) {
+          if (curTid == 0)
+            return;
+          if (!foundAny || th.ContextSwitches > bestCtxSw) {
+            foundAny = true;
+            bestCtxSw = th.ContextSwitches;
+            bestTid = curTid;
+          }
+        });
+    if (bestTid == 0)
+      return false;
+    HANDLE hTop = OpenThread(THREAD_SUSPEND_RESUME, FALSE, bestTid);
+    if (!hTop) {
+      char errBuf[160];
+      snprintf(errBuf, sizeof(errBuf),
+               "Failed to OpenThread(TID=%lu) for lsass suspend: err=%lu",
+               bestTid, GetLastError());
+      LogDebug(errBuf);
+      return false;
+    }
+    DWORD prevCount = SuspendThread(hTop);
+    DWORD susErr = GetLastError();
+    CloseHandle(hTop);
+    char logBuf[160];
+    if (prevCount == static_cast<DWORD>(-1)) {
+      snprintf(logBuf, sizeof(logBuf),
+               "Failed to SuspendThread lsass TID=%lu: err=%lu", bestTid,
+               susErr);
+      LogDebug(logBuf);
+      return false;
+    }
+    rule.suspendedAudioTids.insert(bestTid);
+    rule.isAudioThreadSuspended = true;
+    snprintf(logBuf, sizeof(logBuf),
+             "Suspended lsass.exe top ContextSwitches thread: TID=%lu "
+             "(CtxSw=%lu, prevCount=%lu)",
+             bestTid, bestCtxSw, prevCount);
+    LogDebug(logBuf);
+    return true;
+  }
+
   DWORD targetTid = (tid != 0) ? tid : rule.activeAudioTid;
   if (targetTid == 0)
     return false;
@@ -1288,7 +1353,7 @@ bool ThreadIsolator::IsAudioThreadSuspended(size_t index, DWORD tid) const {
   if (index >= m_config.rules.size())
     return false;
   const auto &rule = m_config.rules[index];
-  if (IsAudioDgProcess(rule.processName)) {
+  if (IsType0Process(rule.processName)) {
     return rule.isAudioThreadSuspended;
   }
   if (tid == 0)
@@ -1303,9 +1368,10 @@ void ThreadIsolator::ResumeAllSuspendedThreads(bool restoreAudioDg) {
   }
   for (auto &rule : m_config.rules) {
     ResumeAudioThreadIfSuspended(rule);
-    if (restoreAudioDg && IsAudioDgProcess(rule.processName) &&
+    if (restoreAudioDg && IsType0Process(rule.processName) &&
         !rule.isBypassed) {
-      RestoreAudioDgProcessLocked(rule.activePid);
+      RestoreAudioDgProcessLocked(rule.activePid,
+                                  IsLsassProcess(rule.processName));
     }
   }
 }
@@ -1584,16 +1650,20 @@ void ThreadIsolator::ClearChromiumTrackingState(DWORD pid) {
   m_highQosAppliedPids.erase(pid);
 }
 
-// audiodg.exe (AppType: 0) 終了・削除・Bypass 時の標準状態復元 (全コア 0xFFF /
-// Normal / Boost有効 / 全TID +2)
-void ThreadIsolator::RestoreAudioDgProcessLocked(DWORD targetPid) {
+// AppType: 0 (audiodg.exe / lsass.exe) 終了・削除・Bypass 時の標準状態復元
+// audiodg.exe: 全コア 0xFFF / Normal / Boost有効 / 全TID +2
+// lsass.exe: 全コア 0xFFF / 記録済み元優先度クラス / Boost有効 / 変更済みTIDを元優先度へ
+void ThreadIsolator::RestoreAudioDgProcessLocked(DWORD targetPid,
+                                                 bool isLsass) {
   EnableDebugPrivilegeOnce();
   std::vector<DWORD> pids;
   if (targetPid != 0) {
     pids.push_back(targetPid);
   }
+  // 同一種別 (audiodg / lsass) の適用済み PID のみを復元対象に含める
   for (const auto &kv : m_audioDgAppliedTids) {
     if (kv.first != 0 &&
+        (m_lsassType0Pids.count(kv.first) > 0) == isLsass &&
         std::find(pids.begin(), pids.end(), kv.first) == pids.end()) {
       pids.push_back(kv.first);
     }
@@ -1604,7 +1674,9 @@ void ThreadIsolator::RestoreAudioDgProcessLocked(DWORD targetPid) {
       PROCESSENTRY32 pe = {sizeof(pe)};
       if (Process32First(hSnap, &pe)) {
         do {
-          if (IsAudioDgProcess(pe.szExeFile)) {
+          bool match = isLsass ? IsLsassProcess(pe.szExeFile)
+                               : IsAudioDgProcess(pe.szExeFile);
+          if (match) {
             pids.push_back(pe.th32ProcessID);
           }
         } while (Process32Next(hSnap, &pe));
@@ -1624,26 +1696,79 @@ void ThreadIsolator::RestoreAudioDgProcessLocked(DWORD targetPid) {
       if (fullMask != 0) {
         SetProcessAffinityMask(hProc, fullMask);
       }
-      SetPriorityClass(hProc, NORMAL_PRIORITY_CLASS);
+      if (isLsass) {
+        // lsass.exe: 記録済み元優先度クラスと不一致の場合のみ復元
+        auto itCls = m_lsassOrigPrioClass.find(pid);
+        if (itCls != m_lsassOrigPrioClass.end() && itCls->second != 0) {
+          DWORD curCls = GetPriorityClass(hProc);
+          if (curCls != itCls->second) {
+            SetPriorityClass(hProc, itCls->second);
+          }
+        }
+      } else {
+        SetPriorityClass(hProc, NORMAL_PRIORITY_CLASS);
+      }
       SetProcessPriorityBoost(hProc, FALSE);
       m_highQosAppliedPids.erase(pid);
       CloseHandle(hProc);
     }
 
-    std::vector<THREADENTRY32> threads;
-    EnumerateProcessThreadsWithNtFallback(pid, threads, nullptr, true);
+    if (isLsass) {
+      // lsass.exe: 優先度を変更した TID のみ記録済み元優先度へ復元
+      auto itOrig = m_lsassOrigThreadPrio.find(pid);
+      if (itOrig != m_lsassOrigThreadPrio.end()) {
+        for (const auto &tp : itOrig->second) {
+          HANDLE hTh = OpenThreadWithFallback(tp.first, true);
+          if (hTh) {
+            SetThreadPriority(hTh, tp.second);
+            CloseHandle(hTh);
+          }
+        }
+      }
+    } else {
+      std::vector<THREADENTRY32> threads;
+      EnumerateProcessThreadsWithNtFallback(pid, threads, nullptr, true);
 
-    for (const auto &te : threads) {
-      HANDLE hTh = OpenThreadWithFallback(te.th32ThreadID, true);
-      if (hTh) {
-        SetThreadPriority(hTh, THREAD_PRIORITY_HIGHEST); // +2
-        CloseHandle(hTh);
+      for (const auto &te : threads) {
+        HANDLE hTh = OpenThreadWithFallback(te.th32ThreadID, true);
+        if (hTh) {
+          SetThreadPriority(hTh, THREAD_PRIORITY_HIGHEST); // +2
+          CloseHandle(hTh);
+        }
       }
     }
-  }
 
-  m_audioDgAppliedTids.clear();
-  m_audioDgLastPrio.clear();
+    m_audioDgAppliedTids.erase(pid);
+    m_audioDgLastPrio.erase(pid);
+    m_lsassType0Pids.erase(pid);
+    m_lsassOrigPrioClass.erase(pid);
+    m_lsassOrigThreadPrio.erase(pid);
+  }
+}
+
+bool ThreadIsolator::HasType0AppliedPidsLocked(bool isLsass) const {
+  for (const auto &kv : m_audioDgAppliedTids) {
+    if ((m_lsassType0Pids.count(kv.first) > 0) == isLsass) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ThreadIsolator::RecordLsassOrigThreadPrioLocked(DWORD pid, DWORD tid) {
+  auto &origMap = m_lsassOrigThreadPrio[pid];
+  if (origMap.find(tid) != origMap.end())
+    return;
+  int orig = THREAD_PRIORITY_NORMAL;
+  HANDLE hTh = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+  if (hTh) {
+    int r = GetThreadPriority(hTh);
+    if (r != THREAD_PRIORITY_ERROR_RETURN) {
+      orig = r;
+    }
+    CloseHandle(hTh);
+  }
+  origMap[tid] = orig;
 }
 
 // Suspend 中オーディオスレッドの安全な Resume
@@ -1678,8 +1803,8 @@ void ThreadIsolator::ResumeAudioThreadIfSuspended(ProcessRule &rule) {
 bool ThreadIsolator::UpdateDisplayThreadCount(ProcessRule &rule,
                                               int totalThreadCount) {
   int displayThreadCount = 0;
-  if (rule.appType == 2 || IsAudioDgProcess(rule.processName)) {
-    // Chromium 系ブラウザ (AppType: 2) および audiodg.exe (AppType: 0):
+  if (rule.appType == 2 || IsType0Process(rule.processName)) {
+    // Chromium 系ブラウザ (AppType: 2) および audiodg.exe / lsass.exe (AppType: 0):
     // 確定後もプロセス全体の総スレッド数を常時反映
     displayThreadCount = totalThreadCount;
   } else if (rule.isAudioIsolated) {
@@ -2564,6 +2689,9 @@ bool ThreadIsolator::ScanAndIsolate() {
   EraseDeadPidKeys(m_lastProcessThreadCount, allActivePids);
   EraseDeadPidKeys(m_audioDgAppliedTids, allActivePids);
   EraseDeadPidKeys(m_audioDgLastPrio, allActivePids);
+  EraseDeadPidSet(m_lsassType0Pids, allActivePids);
+  EraseDeadPidKeys(m_lsassOrigPrioClass, allActivePids);
+  EraseDeadPidKeys(m_lsassOrigThreadPrio, allActivePids);
   EraseDeadPidSet(m_highQosAppliedPids, allActivePids);
 
   // 2. 各登録ルールのプロセスを検査・アフィニティ制御
@@ -2602,8 +2730,10 @@ bool ThreadIsolator::ScanAndIsolate() {
     // 監視除外・ペンディング (チェックON時)
     // はスレッド走査・アフィニティ制御・優先度制御を完全スキップ
     if (rule.isBypassed) {
-      if (IsAudioDgProcess(rule.processName) && !m_audioDgAppliedTids.empty()) {
-        RestoreAudioDgProcessLocked(rule.activePid);
+      if (IsType0Process(rule.processName) &&
+          HasType0AppliedPidsLocked(IsLsassProcess(rule.processName))) {
+        RestoreAudioDgProcessLocked(rule.activePid,
+                                    IsLsassProcess(rule.processName));
       }
       if (rule.detectedThreadName != "Bypassed") {
         rule.detectedThreadName = "Bypassed";
@@ -2628,9 +2758,9 @@ bool ThreadIsolator::ScanAndIsolate() {
       continue;
     }
 
-    // 初回・専用種別判定 (0: 未判定/audiodg.exe固定, 1: 非Chromium, 2:
+    // 初回・専用種別判定 (0: 未判定/audiodg.exe・lsass.exe固定, 1: 非Chromium, 2:
     // Chromium系, 3: DAW型高負荷, 4: Roon専用, 5: Voicemeeter専用)
-    if (IsAudioDgProcess(rule.processName)) {
+    if (IsType0Process(rule.processName)) {
       rule.appType = 0;
     } else if (IsRoonApplianceProcess(rule.processName) ||
                IsRaatServerProcess(rule.processName) ||
@@ -2685,7 +2815,7 @@ bool ThreadIsolator::ScanAndIsolate() {
     }
     DWORD_PTR parentMask = audioMask | baseNormal;
 
-    if (IsAudioDgProcess(rule.processName)) {
+    if (IsType0Process(rule.processName)) {
       IsolateAudioDgRule(rule, it->second, processThreads, audioMask,
                          stateChanged);
     } else if (rule.appType == 2) {
@@ -2738,6 +2868,7 @@ void ThreadIsolator::IsolateAudioDgRule(
   DWORD latestIsolatedPid = 0;
   int latestPidThreadCount = 0;
   bool accessDenied = false;
+  const bool isLsass = IsLsassProcess(rule.processName);
   for (DWORD pid : pids) {
     auto ptIt = processThreads.find(pid);
     int pidThreadCount = (ptIt != processThreads.end())
@@ -2774,6 +2905,14 @@ void ThreadIsolator::IsolateAudioDgRule(
       // 3. PID にプロセス優先度クラスを適用 (Col 3 明示変更時のみ SetPriorityClass を実行)
       int targetAudioPrio = rule.GetSlotPriority(0);
       DWORD curPrioClass = GetPriorityClass(hProc);
+      if (isLsass) {
+        // lsass.exe: 復元用に初回検出時の元優先度クラスを記録
+        m_lsassType0Pids.insert(pid);
+        if (curPrioClass != 0 &&
+            m_lsassOrigPrioClass.find(pid) == m_lsassOrigPrioClass.end()) {
+          m_lsassOrigPrioClass[pid] = curPrioClass;
+        }
+      }
       bool procPrioSet = false;
       if (rule.processPriorityModified && rule.processPriorityClass != 0) {
         if (curPrioClass != 0 && curPrioClass != rule.processPriorityClass) {
@@ -2808,6 +2947,9 @@ void ThreadIsolator::IsolateAudioDgRule(
           ptIt != processThreads.end()) {
         int absPrio = DecodeFixedThreadPriority(targetAudioPrio);
         for (const auto &te : ptIt->second) {
+          if (isLsass) {
+            RecordLsassOrigThreadPrioLocked(pid, te.th32ThreadID);
+          }
           HANDLE hThFix =
               OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
                          FALSE, te.th32ThreadID);
@@ -2823,6 +2965,9 @@ void ThreadIsolator::IsolateAudioDgRule(
           rule.resetPriorityToZeroRequested[0]) {
         if (ptIt != processThreads.end()) {
           for (const auto &te : ptIt->second) {
+            if (isLsass) {
+              RecordLsassOrigThreadPrioLocked(pid, te.th32ThreadID);
+            }
             HANDLE hTh =
                 OpenThread(THREAD_SET_INFORMATION, FALSE, te.th32ThreadID);
             if (hTh) {
@@ -2855,6 +3000,9 @@ void ThreadIsolator::IsolateAudioDgRule(
           DWORD tid = te.th32ThreadID;
           bool isNewTid = (appliedTids.find(tid) == appliedTids.end());
           if (targetAudioPrio != 0 && (isNewTid || prioChanged)) {
+            if (isLsass) {
+              RecordLsassOrigThreadPrioLocked(pid, tid);
+            }
             HANDLE hTh = OpenThreadWithFallback(tid, true);
             if (hTh) {
               if (IsFixedThreadPriority(targetAudioPrio)) {
@@ -4822,6 +4970,15 @@ bool ThreadIsolator::IsAudioDgProcess(const std::string &name) {
          _stricmp(name.c_str(), "audiodg") == 0;
 }
 
+bool ThreadIsolator::IsLsassProcess(const std::string &name) {
+  return _stricmp(name.c_str(), "lsass.exe") == 0 ||
+         _stricmp(name.c_str(), "lsass") == 0;
+}
+
+bool ThreadIsolator::IsType0Process(const std::string &name) {
+  return IsAudioDgProcess(name) || IsLsassProcess(name);
+}
+
 bool ThreadIsolator::IsRoonApplianceProcess(const std::string &name) {
   return _stricmp(name.c_str(), "roonappliance.exe") == 0 ||
          _stricmp(name.c_str(), "roonappliance") == 0;
@@ -4858,7 +5015,7 @@ void ThreadIsolator::NormalizeSpecialRule(ProcessRule &rule) {
     rule.appType = 4;
   } else if (IsVoicemeeterProcess(rule.processName)) {
     rule.appType = 5;
-  } else if (IsAudioDgProcess(rule.processName)) {
+  } else if (IsType0Process(rule.processName)) {
     rule.appType = 0;
   }
 

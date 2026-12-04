@@ -46,7 +46,7 @@ struct ProcessRule {
   // 監視除外・ペンディングフラグ
   // (チェックONで監視・アイソレートから除外、デフォルト: false)
   bool isBypassed = false;
-  // appType アプリ種別判定 (0: 未判定/audiodg, 1: 非Chromium, 2: Chromium系, 3:
+  // appType アプリ種別判定 (0: 未判定/audiodg/lsass, 1: 非Chromium, 2: Chromium系, 3:
   // DAW型高負荷, 4: Roon専用, 5: Voicemeeter専用)
   int appType = 0;
   std::vector<DWORD> activeAudioTids; // 検出・確定されたオーディオスレッドID群 (スロット順)
@@ -281,8 +281,14 @@ private:
   // ── リファクタリング: 共通ヘルパーメソッド ──
   // Chromium 系 PID 追跡状態の一括クリア
   void ClearChromiumTrackingState(DWORD pid);
-  // audiodg.exe (AppType: 0) 終了・削除・Bypass 時の標準状態復元 (全コア 0xFFF / Normal / Boost有効 / 全TID +2)
-  void RestoreAudioDgProcessLocked(DWORD targetPid = 0);
+  // AppType: 0 終了・削除・Bypass 時の標準状態復元
+  // audiodg.exe: 全コア 0xFFF / Normal / Boost有効 / 全TID +2
+  // lsass.exe (isLsass=true): 全コア 0xFFF / 記録済み元優先度クラス / Boost有効 / 変更済みTIDを記録済み元優先度へ
+  void RestoreAudioDgProcessLocked(DWORD targetPid = 0, bool isLsass = false);
+  // AppType: 0 適用済み PID が指定種別 (audiodg / lsass) に存在するか
+  bool HasType0AppliedPidsLocked(bool isLsass) const;
+  // lsass.exe: TID の元スレッド優先度を初回変更前に 1 回だけ記録
+  void RecordLsassOrigThreadPrioLocked(DWORD pid, DWORD tid);
   // Suspend 中オーディオスレッドの安全な Resume
   static void ResumeAudioThreadIfSuspended(ProcessRule &rule);
   // 表示用スレッドカウントの算出・更新 (戻り値: stateChanged)
@@ -380,6 +386,10 @@ private:
   // audiodg.exe (AppType: 0) 適用済み TID セットおよび前回適用優先度 (キー: PID)
   std::unordered_map<DWORD, std::unordered_set<DWORD>> m_audioDgAppliedTids;
   std::unordered_map<DWORD, int> m_audioDgLastPrio;
+  // lsass.exe (AppType: 0) 適用済み PID セット、元プロセス優先度クラス、元スレッド優先度 (キー: PID)
+  std::unordered_set<DWORD> m_lsassType0Pids;
+  std::unordered_map<DWORD, DWORD> m_lsassOrigPrioClass;
+  std::unordered_map<DWORD, std::unordered_map<DWORD, int>> m_lsassOrigThreadPrio;
 
   // 永続オーディオスレッドトラッキング (キー: PID, 値: (キー: TID, 値:
   // スレッド表示名))
@@ -443,6 +453,9 @@ public:
   void UpdateUnlistedExclusions(const std::vector<std::string> &exclusions);
   DWORD GetUnlistedApplyCount() const;
   static bool IsAudioDgProcess(const std::string &name);
+  static bool IsLsassProcess(const std::string &name);
+  // AppType: 0 (PID 単位制御) 対象: audiodg.exe / lsass.exe
+  static bool IsType0Process(const std::string &name);
   static bool IsRoonApplianceProcess(const std::string &name);
   static bool IsRaatServerProcess(const std::string &name);
   static bool IsRoonBridgeProcess(const std::string &name);

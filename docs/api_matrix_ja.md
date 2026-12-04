@@ -98,7 +98,7 @@
 ## 2. ポーリング周期（5段階＋単発）× `AppType (0〜5)` 早見表
 
 ### `AppType (0〜5)` の定義
-- **`Type 0`**: `audiodg.exe`（Windows オーディオエンジン専用）
+- **`Type 0`**: `audiodg.exe` / `lsass.exe`（PID 単位制御専用）
 - **`Type 1`**: 一般非 Chromium アプリ（音楽プレイヤー、ゲーム等）
 - **`Type 2`**: Chromium 系アプリ（Chrome, Edge, Brave, Vivaldi 等）
 - **`Type 3`**: DAW 型高負荷アプリ（Nuendo, Cubase 等 / `TimeCritical` スレッド 2 本以上）
@@ -275,8 +275,9 @@
 | ピッカー優先度変更 | 全 `Type 0〜5` | `SetPriorityClass` / `SetThreadPriority` / `NtSet` | 操作時 1回のみ |
 | ピッカー非アタッチ復帰 | 全 `Type 0〜5` | *(発行なし：OS優先度を維持し監視解除)* | 0回 |
 | Col 4 (`❚❚`) 停止・再開 | `Type 0` (`audiodg`) | `NtSuspendProcess` / `NtResumeProcess` | 操作時 1回のみ |
+| Col 4 (`❚❚`) 停止・再開 | `Type 0` (`lsass`) | `NtQuerySystemInformation` + `SuspendThread` / `ResumeThread` | 操作時 1回のみ |
 | Col 4 (`❚❚`) 停止・再開 | `Type 1〜5` | `SuspendThread` / `ResumeThread` | 操作時 1回のみ |
-| `audiodg` 解除・終了時 | `Type 0` (`audiodg`) | 全コア復元 + `NORMAL` + Boost有効 + 全TID `+2` | 解除・終了時 1回のみ |
+| `Type 0` 解除・終了時 | `Type 0` (`audiodg` / `lsass`) | 全コア復元 + Boost有効 + 優先度復元（`audiodg`: `NORMAL`/`+2`、`lsass`: 記録値） | 解除・終了時 1回のみ |
 
 - **`Ctrl` + 終了・再起動時の `audiodg.exe` 非復元**: メイン画面の `[Exit]` ボタンおよびタスクトレイの `Exit` / `Restart` / `Restart as Administrator` を `Ctrl` キー押下中に実行した場合は、`RestoreAudioDgProcessLocked` をスキップして現在のコア・優先度設定を維持する。
 - **`Type 1, 3, 4, 5` の 2 回目 `Dyn Pri` 取得**: 3.0 秒経過後の次回 `INI × 6` ターン（特定から約 3.0〜4.5 秒後）に実行される。

@@ -1075,7 +1075,7 @@ static void SaveConfig(const ati::GlobalConfig &config,
                           ? rule.audioAffinityMask
                           : ati::ThreadIsolator::MakeCoreMask(rule.audioCore);
     std::string val;
-    if (ati::ThreadIsolator::IsAudioDgProcess(rule.processName)) {
+    if (ati::ThreadIsolator::IsType0Process(rule.processName)) {
       val += "AppType:0";
     } else if (rule.appType != 0) {
       val += "AppType:" + std::to_string(rule.appType);
@@ -3689,7 +3689,7 @@ static INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT msg, WPARAM wParam,
   case WM_INITDIALOG: {
     LogDebug("WM_INITDIALOG: start");
     g_hMainDlg = hDlg;
-    SetWindowTextA(hDlg, "Audio Thread Isolator v2.0.3");
+    SetWindowTextA(hDlg, "Audio Thread Isolator v2.0.4");
 
     HWND hList = GetDlgItem(hDlg, IDC_LIST_PROCESSES);
     if (!hList)
@@ -4347,7 +4347,7 @@ static INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT msg, WPARAM wParam,
             if (dr.ruleIndex < rules.size()) {
               const auto &targetRule = rules[dr.ruleIndex];
               bool isAudioDg =
-                  ati::ThreadIsolator::IsAudioDgProcess(targetRule.processName);
+                  ati::ThreadIsolator::IsType0Process(targetRule.processName);
               if (targetRule.isRunning &&
                   (dr.tid != 0 || (isAudioDg && targetRule.isAudioIsolated))) {
                 g_isolator.ToggleSuspendAudioThread(dr.ruleIndex, dr.tid);
@@ -4723,7 +4723,7 @@ static INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT msg, WPARAM wParam,
                 RECT rcCb = {cbX, cbY, cbX + cbSize, cbY + cbSize};
                 UINT uState = DFCS_BUTTONCHECK;
                 bool isAudioDg =
-                    ati::ThreadIsolator::IsAudioDgProcess(r.processName);
+                    ati::ThreadIsolator::IsType0Process(r.processName);
                 if (!r.isRunning ||
                     (dr.tid == 0 && !(isAudioDg && r.isAudioIsolated))) {
                   uState |= DFCS_INACTIVE;

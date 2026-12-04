@@ -63,6 +63,8 @@ ATI は登録されたプロセス内からオーディオ再生スレッドを�
 ### 4. アプリケーション種別ごとの専用制御
 - **Windows オーディオエンジン (`audiodg.exe`)**:
   - 内部スレッドが短時間で頻繁に入れ替わるため、プロセス全体（PID）にオーディオ専用コアマスク・プロセス優先度クラス・HighQoS を適用し、配下の全スレッド（全 TID）へ指定優先度を適用します（※ `LOCAL SERVICE` 権限で動作するため管理者権限起動が必要）。
+- **ローカル セキュリティ機関 (`lsass.exe`)**:
+  - JPLAY フォーラムの [Boost your SQ - kill lsass.exe!](https://jplay.eu/forum/index.php?/topic/6358-boost-your-sq-kill-lsassexe/) で示された着想（オリジナルは `lsass.exe` の終了）に対し、ATI では稼働中の `lsass.exe` にアタッチしてオーディオ専用コア# 以外へ退避させ、優先度を引き下げる方式で制御します（※ 管理者権限起動および OS 側の「ローカル セキュリティ機関の保護」解除が必要）。
 - **Chromium 系ブラウザ**:
   - 内部の Audio Service プロセスを特定し、音声送出スレッドを追従します。
 - **Voicemeeter**:
@@ -112,6 +114,12 @@ ATI のデフォルト設定では、登録されたアプリの起動を検知�
 ### 4. Tips（特定アプリケーションの設定例・トラブルシューティング）
 - **`audiodg.exe`（Windows オーディオエンジン）**:
   - 上記の MMCSS `Tasks\Audio` 無効化（`"Dummy"`）と ATI の管理者権限起動を行った上で、専用コア（例 `#3`）＋ **`Idle 1`** に固定する設定が定番ベースラインです。
+- **`lsass.exe`（ローカル セキュリティ機関のアタッチ手順と退避設定）**:
+  - **考案元と制御方式の違い**: 本機能は ATI 作者独自の発案ではなく、[Boost your SQ - kill lsass.exe! (JPLAY Forum)](https://jplay.eu/forum/index.php?/topic/6358-boost-your-sq-kill-lsassexe/) がオリジナルです。オリジナルが `lsass.exe` を強制終了する手法であるのに対し、ATI では `lsass.exe`（`AppType: 0`）にアタッチし、Col 8（`Audio`）に**オーディオ専用コア# 以外の通常コア**（例: `#0,1` 等）を指定して退避させ、優先度を落とす（例: `Idle 1`）方式を採っています（Col 4 `❚❚` は累計コンテキストスイッチ数最上位の 1 スレッドのみを一時停止）。
+  - **アタッチ事前手順（`Need Admin` 解消）**: Windows 11 等では既定で LSA 保護（PPL）が有効なため、管理者起動でもそのままでは `Need Admin` になります。
+    1. **レジストリ確認**: `reg query HKLM\SYSTEM\CurrentControlSet\Control\Lsa /v RunAsPPL`（および `RunAsPPLBoot`）が `0x1` / `0x2` の場合、またはイベントログ（システム・`Wininit` ID `12`）に保護起動の記録がある場合は PPL が有効です。
+    2. **UI からの解除**: 「Windows セキュリティ」→「デバイス セキュリティ」→「コア分離」を開き、**「ローカル セキュリティ機関の保護」** を **「オフ」** にして OS を再起動します。
+    3. **再起動後に「オン」へ戻る場合**: `gpedit.msc`（コンピューターの構成 → 管理用テンプレート → システム → ローカル セキュリティ機関 →「追加の LSA 保護として実行するように LSASS を構成する」を **「無効」**）およびレジストリ `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` の `RunAsPPL` / `RunAsPPLBoot`（＋ポリシーキー `HKLM\SOFTWARE\Policies\Microsoft\Windows\System` の `RunAsPPL`）を `0` に設定して再起動します（詳細・注意事項は [docs/spec_ja.md](docs/spec_ja.md) セクション 3 を参照）。
 - **Chromium 系ブラウザ（Vivaldi / Chrome / Edge 等）**:
   - YouTube 等の Web 再生では、Audio Service プロセスを **`Idle`** クラスにし、オーディオスレッドを元優先度（`9〜10`）基準の **`Fixed 11`** 等に設定すると安定して動作します。
 - **Roon**:

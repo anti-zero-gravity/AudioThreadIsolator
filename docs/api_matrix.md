@@ -91,7 +91,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 ## 2. Polling Tiers (5 Tiers + One-Shot) × `AppType (0..5)` Quick Reference
 
 ### `AppType (0..5)` Definitions
-- **`Type 0`**: `audiodg.exe` (Windows Audio Device Graph Isolation)
+- **`Type 0`**: `audiodg.exe` / `lsass.exe` (PID-level control dedicated)
 - **`Type 1`**: General non-Chromium apps (media players, games, etc.)
 - **`Type 2`**: Chromium-based apps (Chrome, Edge, Brave, Vivaldi, etc.)
 - **`Type 3`**: DAW / multi-priority apps (Nuendo, Cubase, etc. / >=2 `TimeCritical` threads)
@@ -262,8 +262,9 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | Picker Priority Change | All `Type 0..5` | `SetPriorityClass` / `SetThreadPriority` / `NtSet` | Once per Action |
 | Picker Unattach Reset | All `Type 0..5` | *(None: preserves OS priority, stops tracking)* | 0 calls |
 | Col 4 (`❚❚`) Suspend/Resume | `Type 0` (`audiodg`) | `NtSuspendProcess` / `NtResumeProcess` | Once per Action |
+| Col 4 (`❚❚`) Suspend/Resume | `Type 0` (`lsass`) | `NtQuerySystemInformation` + `SuspendThread` / `ResumeThread` | Once per Action |
 | Col 4 (`❚❚`) Suspend/Resume | `Type 1..5` | `SuspendThread` / `ResumeThread` | Once per Action |
-| `audiodg` Release / Exit | `Type 0` (`audiodg`) | Restore All Cores + `NORMAL` + Boost ON + All TIDs `+2` | Once on Release/Exit |
+| `Type 0` Release / Exit | `Type 0` (`audiodg` / `lsass`) | Restore All Cores + Boost ON + Restore Priority (`audiodg`: `NORMAL`/`+2`, `lsass`: recorded) | Once on Release/Exit |
 
 - **Skipping `audiodg.exe` Restore via `Ctrl` + Exit/Restart**: Holding `Ctrl` while invoking **`[Exit]`** or tray **`Exit`** / **`Restart`** / **`Restart as Administrator`** skips `RestoreAudioDgProcessLocked` and preserves active cores and priorities.
 - **2nd `Dyn Pri` Check for `Type 1, 3, 4, 5`**: Executes on the first `INI × 6` tick after 3.0s elapse (roughly 3.0-4.5s post-identification). Changing priority settings via picker also re-triggers this 2-stage check.
