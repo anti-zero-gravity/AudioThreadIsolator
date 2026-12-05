@@ -1080,14 +1080,18 @@ static void SaveConfig(const ati::GlobalConfig &config,
     } else if (rule.appType != 0) {
       val += "AppType:" + std::to_string(rule.appType);
     }
-    if (rule.cyclesDelta > 0.0) {
+    double saveDelta = rule.cyclesDelta;
+    if (rule.appType == 2 && saveDelta <= 0.0) {
+      saveDelta = 10.0;
+    }
+    if (saveDelta > 0.0) {
       if (!val.empty())
         val += ", ";
       char dBuf[32];
-      if (std::floor(rule.cyclesDelta) == rule.cyclesDelta) {
-        snprintf(dBuf, sizeof(dBuf), "%.0f", rule.cyclesDelta);
+      if (std::floor(saveDelta) == saveDelta) {
+        snprintf(dBuf, sizeof(dBuf), "%.0f", saveDelta);
       } else {
-        snprintf(dBuf, sizeof(dBuf), "%.1f", rule.cyclesDelta);
+        snprintf(dBuf, sizeof(dBuf), "%.1f", saveDelta);
       }
       val += "Delta:" + std::string(dBuf);
     }
@@ -3689,7 +3693,7 @@ static INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT msg, WPARAM wParam,
   case WM_INITDIALOG: {
     LogDebug("WM_INITDIALOG: start");
     g_hMainDlg = hDlg;
-    SetWindowTextA(hDlg, "Audio Thread Isolator v2.0.4");
+    SetWindowTextA(hDlg, "Audio Thread Isolator v2.0.5");
 
     HWND hList = GetDlgItem(hDlg, IDC_LIST_PROCESSES);
     if (!hList)

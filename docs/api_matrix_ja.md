@@ -31,13 +31,13 @@
 | `SetProcessPriorityBoost` | PID | 初回/解除 (1回) | 極小 | `Type 0`（`audiodg` / `lsass`）の動的優先度ブースト無効化・復元 |
 | `QueryFullProcessImageNameA` | PID | 初回 1回のみ | 小 | EXEパス取得（Chromium 初回判定用） |
 | `NtQueryInformationProcess` | 子PID | 未特定時のみ | 小 | PEB 取得（Chromium 子プロセス特定用） |
-| `NtSuspendProcess / Resume` | PID | 手動時 (1回) | 小 | `audiodg.exe` プロセス全体の一時停止 |
+| `NtSuspendProcess / Resume` | PID | 手動時 (1回) | 小 | `Type 0`（`audiodg` / `lsass`）プロセス全体の一時停止 |
 
 #### 実行コスト・動作備考（1.1）
 - **`CreateToolhelp32Snapshot` + `Process32First / Next`**: 全監視ルールが起動中（`Type 2` の `audioServicePid != 0` を含む）かつ `UnlistedMask=0` かつ強制再スキャン要求なし時は **0回（スキップ）**。`PID <= 4` は除外し、登録済 PID の死亡検出やルール変更・手動復帰時は次ターン即再取得する。
 - **`NtQuerySystemInformation` (`SystemProcessInformation = 5`)**: カーネルの `WaitReason`・`ContextSwitches` 取得や PPL 制限下の代替列挙のため **OS 全域の全プロセス・全スレッド情報** を 1 回でダンプ取得し、対象 PID のスレッド情報を一括抽出する。通常環境では 1・2 のみに限定し（`Type 1, 2, 3, 5` と `RoonAppliance.exe` では **生涯 0回**）、PPL 制限環境のみ 3 が発火する：
   1. **`RAATServer.exe`（`Type 4`）**: オーディオスレッド未特定時のみ 3.0 秒に 1 回（`INI × 6`）呼び出して `WaitReason == 4` を探索し、特定・隔離後は **0回**。
-  2. **`Type 0`（`audiodg.exe` / `lsass.exe`）`Dyn Pri` 取得および `lsass` `❚❚` 特定**: 初回検出時・優先度変更時の **0秒後＋約3秒後（計2回）** のみ `ContextSwitches` 最上位スレッドの `Dyn Pri` を取得し（定常 **0回**）、`lsass.exe` の `❚❚` 押下時のみ最上位 TID 特定に 1 回使用する。
+  2. **`Type 0`（`audiodg.exe` / `lsass.exe`）`Dyn Pri` 取得**: 初回検出時・優先度変更時の **0秒後＋約3秒後（計2回）** のみ `ContextSwitches` 最上位スレッドの `Dyn Pri` を取得（定常 **0回**）。
   3. **PPL 保護プロセスでのスレッド列挙フォールバック**: `OpenProcess(PROCESS_QUERY_INFORMATION)` が拒否されて `NtGetNextThread` で列挙できない対象（PPL 保護下の `audiodg.exe` 等）のみ、`WalkSystemProcessThreads` で全 TID を取得する。
 - **`GetExitCodeProcess`**: カーネル `EPROCESS` の終了コード参照のみで数ナノ秒で完了し、毎ターンのスナップショットを代替する。対象は **`m_config.rules` に登録された稼働 `PID > 4` のみ**（数個）に限定し、未登録アプリやシステムプロセスの終了で不要な `SNAPPROCESS` を誘発しない。
 - **`SetProcessInformation` (`ProcessPowerThrottling = 4`)**: 新規 PID 検出時の初回 1 回のみ発行（定常 **0回**）。
@@ -66,7 +66,7 @@
 #### 実行コスト・動作備考（1.2）
 - **`NtGetNextThread` + `NtQueryInformationThread` (`ThreadBasicInformation`)**: OS 全域走査を行わず、
  対象 PID 内のスレッド `N` 本のみ直接列挙し、ループ内で `TID` と `AffinityMask` を 1 パス同時回収する（`ApplyAudioThreadSettings` / `EvacuateNormalThreadSettings` へ `knownAffinity` を引き渡して再発行を抑制し、`Type 2` の未使用 `TEB` 取得も削除済）。取得失敗や解除確認時は `GetThreadId` にフォールバックする。
-- **`OpenThread` の定常削減**: 非 Chromium（`Type 1, 3, 4, 5`）の隔離確定後および `Type 2` 定常時は、通常スレッド（`Type 2` の `flag=1` と `alreadyEvacuated` 一致スレッドを含む）のオープンをスキップし、確定オーディオスレッド（1〜2本）や未確定候補のみ開く。
+- **`OpenThread` の定常削減**: 非 Chromium（`Type 1, 3, 4, 5`）の隔離確定後は通常スレッドのオープンをスキップして確定オーディオスレッド（1〜2本）のみ開き、`Type 2` でも親制御スレッド（`flag=1`）の計測と `alreadyEvacuated` 一致スレッドへの退避維持用再オープンをスキップする。
 - **32KB コールスタック走査（`ReadProcessMemory` 他）**: `Cycles Delta` が閾値を超えた未検査スレッド（`inspectedTids` 未登録）に対し、
  **生涯 1 回のみ** 実行してオーディオ DLL（`audioses.dll`, `asio`, `roonmedia.dll`, `ws2_32.dll` 等）を特定する。隔離確定後および `Type 0, 2`・`RAATServer` では **0回**。
 
@@ -115,7 +115,7 @@
 | `INI × 6` | 3.0 秒毎 | `Type 1, 3, 4, 5` | 隔離確定後の定常監視（5ターン休止） |
 | `INI × 6` | 3.0 秒毎 | `Type 1, 3, 5` | `Standby 3..1` 探索（3回連続未検出で休眠） |
 | `INI × 6` | 3.0 秒毎 | `Type 4` (`RAATServer`) | 未特定時の `WaitReason == 4` 探索 |
-| `INI × 3` | 1.5 秒間 | `Type 1, 3, 4, 5` | スレッド特定直後 3 ターンの即応確認 |
+| `INI × 3` | 1.0 秒猶予 | `Type 1, 3, 4, 5` | 特定ターン＋直後 2 ターン（計 3 パス）の即応確認 |
 | `INI × 1` | 500ms 毎 | 全 Type 共通 | 稼働 PID の死活確認 (`GetExitCode`) |
 | `INI × 1` | 500ms 毎 | `Type 0` (`audiodg` / `lsass`) | 常時監視（新規生成 TID の即時捕捉） |
 | `INI × 1` | 500ms 毎 | `Type 2` (Chromium) | `Step 2` 無音待機・再生維持 |
@@ -157,7 +157,7 @@
 
 - 全登録アプリが起動済み（`Type 2` の `audioServicePid != 0` 含む）かつ `UnlistedMask == 0` かつ強制再スキャン要求なしの場合、上記 API はすべて **0回**。`PID <= 4`（System Idle / System）は常時除外する。
 - 初回スキャン未了時・ルール変更/追加時・手動解除復帰直後・登録済 PID 死亡検出時は `INI × 10` を待たず次ターン即再スキャンする。
-- `UnlistedMask` ON 時は、新規 PID が複数あっても **1ターン最大 1 プロセス** ずつ時間分散して退避する。
+- `UnlistedMask` ON 時は、新規 PID が複数あっても **1ターン最大 1 プロセス** ずつ時間分散して退避する（未処理 PID が残っている間は毎ターン連続でスナップショットを更新し、全件消化後に `INI × 10` 周期へ戻る）。
 - `Type 2`（Chromium）の初回探索（`!chromiumScanAttempted`）は `INI × 10` を待たず検出直後に即時 PEB 走査を 1 回実行し、非音声子プロセス初回退避は `Get` なしで `SetProcessAffinityMask` を 1 回発行する。`audio.mojom.AudioService` が特定された時点で PEB 走査は停止（以後 **0回**）する。
 
 ---
@@ -192,11 +192,11 @@
 
 ---
 
-### 3.3 【`INI × 3` 期間】（1.5 秒間：特定直後 3 ターンの即応猶予）
+### 3.3 【`INI × 3` パス期間】（特定ターン＋直後 2 ターン猶予：計 3 パスの即応確認）
 
-- `Type 1, 3, 4, 5` がオーディオスレッドを特定した直後の **3 ターン（1.5秒間）**、および UI で設定変更した直後の **2 ターン（1.0秒間）** は、
+- `Type 1, 3, 4, 5` がオーディオスレッドを特定した直後（`WakeUpSteadyRule(rule, 2)`：特定ターン 1 回＋猶予 2 ターン＝計 3 パス、1.0秒後にゲート移行）、および UI で設定変更した直後の **2 ターン（1.0秒間）** は、
  3 秒ゲートに入らず **毎ターン（500ms毎）で「3.2 定常隔離中」と同じ確認** を行う。
-- 3 ターン経過後、自動的に「3.2（`INI × 6`：3.0秒周期）」へ移行する（なお `INI = 1000ms` 設定時は 3.0秒定常ゲート自体が `INI × 3` となる）。
+- 猶予ターン経過後、自動的に「3.2（`INI × 6`：3.0秒周期）」へ移行する（なお `INI = 1000ms` 設定時は 3.0秒定常ゲート自体が `INI × 3` となる）。
 
 ---
 
@@ -210,8 +210,8 @@
 | `OpenProcess` | ▲ 登録PID分 | ● 2回 | ● 2回 | ● 2回 | ● 2回 |
 | `GetProcessAffinityMask` | - | ● 1回 | ● 1回 | ▲ 初回1回 | ▲ 初回1回 |
 | `SetProcessAffinityMask` | - | ▲ 差分 | ▲ 差分 | ▲ 初回1回 | ▲ 初回1回 |
-| `GetPriorityClass` | - | ● 1回 | ▲ 再生中1回 | ▲ ブラウザ例外 | ▲ 確定枠あり |
-| `SetPriorityClass` | - | ▲ 差分 | ▲ 差分 | ▲ 差分 | ▲ 差分 |
+| `GetPriorityClass` | - | ● 1回 | ▲ 再生中1回 | - | ▲ 確定枠あり |
+| `SetPriorityClass` | - | ▲ 差分 | ▲ 差分 | - | ▲ 差分 |
 | `SetProcessPriorityBoost` | - | ▲ 初回1回 | - | - | - |
 | `OpenThread` | - | ▲ 新規TID | ▲ 候補/確定分 | ● N回 | ● N回 |
 | `CloseHandle` | ▲ 登録PID分 | ● N+2回〜 | ▲ 候補+N+2 | ● 2N+2回 | ● 2N+2回 |
@@ -228,23 +228,22 @@
 
 - **全 Type 死活確認（`!shouldScanProcesses` 時）**: `OpenProcess(QUERY_LIMITED)` + `GetExitCodeProcess` + `CloseHandle` は **`m_config.rules` に登録済の稼働 `PID > 4` のみ**に限定して実行し、`SNAPPROCESS` 実行ターンは **0回**。
 - **`Type 0` (`audiodg.exe` / `lsass.exe`)**: 既存 TID は `m_audioDgAppliedTids` でスキップされるため新規 TID がない限り `OpenThread` は **0回**（Col 2 非アタッチ時は新規出現時も優先度 API **0回**。`lsass.exe` のみ初回優先度変更前に TID ごとに 1 回だけ `GetThreadPriority` で元優先度を記録）。環境の PPL 保護で `OpenProcess(PROCESS_QUERY_INFORMATION)` が拒否された場合は、`NtGetNextThread` の代わりに `NtQuerySystemInformation(5)` による TID 一括取得へフォールバックする。
-- **`Type 2` (`Step 2`)**: `flag == 1`（親制御スレッド）と `alreadyEvacuated` 一致の退避済スレッドは事前キャッシュ照合のみでスキップし、`OpenThread` / `QueryThreadCycleTime` は **0回**（`flag = 0` 候補と `flag = 2` 確定のみ開く）。
-- **`Type 1, 3, 4, 5` の探索と休眠・例外**:
-  - 特定完了後は 3.3（3 ターン猶予）を経て 3.2（`INI × 6`）へ移るため、この `INI × 1` 表の欄は **0回** になる。
+- **`Type 2` (`Step 2`)**: 親制御スレッド（`flag == 1`）はサイクル計測から恒久除外され（`OpenThread` **0回**）、`flag == 0` 候補群と `flag == 2` 確定スレッドのみ `QueryThreadCycleTime` を計測する（既定 `Delta:10`＝`10.0 M/s` 閾値により兄弟 IPC スレッドでの不要な `Step 3` 突入を抑制）。また下段の退避維持パスでは `alreadyEvacuated` 一致スレッドの `OpenThread` をスキップする。
+- **`Type 1, 3, 4, 5` の探索と休眠**:
+  - 特定完了後は 3.3（2 ターン猶予・計 3 パス）を経て 3.2（`INI × 6`）へ移るため、この `INI × 1` 表の欄は **0回** になる。
   - `Type 1, 3, 5` の `Standby 3..1` 待機ターン中・`sleeping...` 中および `RAATServer` 探索中は、`QueryThreadCycleTime`・`GetThreadPriority` ともに **0回**（`GetThreadPriority` 一括取得は探索中の `Type 3` DAW と `Type 5` のみ）。
-  - `Type 1, 3, 4` の探索中でも、名前に `chrome`/`vivaldi`/`edge`/`brave`/`opera` を含む非 `Idle` ルールのみ優先度復元抑止のため毎ターン `GetPriorityClass` を発行する。
 
 ---
 
 ### 3.5 【`INI / 4` 周期】（125ms 毎 × 3回：`Type 2` Chromium 高速サンプリング中）
 
-| 発行 API | `Type 2` (1〜2回目) | `Type 2` (3回目確定) | `Type 0, 1, 3, 4, 5` |
+| 発行 API | `Type 2` (1〜2回目) | `Type 2` (3回目確定) | 他稼働ルール・死活 |
 | :--- | :---: | :---: | :---: |
-| `NtGetNextThread` | ● N回 | ● N回 | - |
-| `NtQueryInformationThread` | ● N回 | ● N回 | - |
-| `OpenProcess` | ● 2回 | ● 2回 | - |
-| `OpenThread` | ● 候補/未退避分 | ● 候補/未退避分 | - |
-| `CloseHandle` | ● 候補+N+2回 | ● 候補+N+2回 | - |
+| `NtGetNextThread` | ● N回 | ● N回 | ▲ アクティブ分 |
+| `NtQueryInformationThread` | ● N回 | ● N回 | ▲ アクティブ分 |
+| `OpenProcess` | ● 2回 | ● 2回 | ▲ 登録PID/アクティブ分 |
+| `OpenThread` | ● 候補/未退避分 | ● 候補/未退避分 | ▲ アクティブ分 |
+| `CloseHandle` | ● 候補+N+2回 | ● 候補+N+2回 | ▲ 登録PID/アクティブ分 |
 | `QueryThreadCycleTime` | ● 候補TID分 | ● 候補TID分 | - |
 | `SetThreadAffinityMask` | - | ● 勝者+未退避分 | - |
 | `SetThreadIdealProcessor` | - | ● 勝者1本 | - |
@@ -253,10 +252,9 @@
 | `NtSetInformationThread` | - | ▲ Fixed差分のみ | - |
 | `SetThreadPriorityBoost` | - | ● 勝者1本 | - |
 
-- `Type 2` の `Step 2` 待機中に `Delta >= 閾値` を検知した時だけ 125ms × 3回（計375ms）動作し、
+- `Type 2` の `Step 2` 待機中に `flag == 0` スレッドで `Delta >= 閾値`（既定 `Delta:10`＝`10.0 M/s`）を検知した時だけ 125ms × 3回（計375ms）動作し、
  3区間の Delta 合計 1 位を `flag = 2` に確定して `INI × 1`（500ms）へ戻る。
-- 計測途中で `Delta == 0` となったスレッドは脱落マーク（`-1`）、`flag = 1`（兄弟音声）と
- `alreadyEvacuated` 一致の退避済スレッドは事前キャッシュでスキップし、`OpenThread` は **0回**。
+- 計測途中で `Delta == 0` となったスレッドは脱落マーク（`-1`）で次区間からスキップされ、`flag = 1`（親制御スレッド）は候補から除外、退避維持パスでは `alreadyEvacuated` 一致の退避済スレッドの `OpenThread` をスキップする。
 - **高速サンプリング中の他ルール挙動**: `TIMER_POLLING_ID` 自体が一時的に `INI / 4`（125ms）へ加速されるため、
  3 ターン（375ms）間は他の有効ルールおよび `GetExitCodeProcess` 死活確認も 125ms 間隔で 3 回動作する。
 
@@ -274,8 +272,7 @@
 | 実測 `Dyn Pri` 取得 | `Type 1〜5` | `NtQueryThread` + `GetThreadPriority` | 0秒 + 約3秒後の 2回 |
 | ピッカー優先度変更 | 全 `Type 0〜5` | `SetPriorityClass` / `SetThreadPriority` / `NtSet` | 操作時 1回のみ |
 | ピッカー非アタッチ復帰 | 全 `Type 0〜5` | *(発行なし：OS優先度を維持し監視解除)* | 0回 |
-| Col 4 (`❚❚`) 停止・再開 | `Type 0` (`audiodg`) | `NtSuspendProcess` / `NtResumeProcess` | 操作時 1回のみ |
-| Col 4 (`❚❚`) 停止・再開 | `Type 0` (`lsass`) | `NtQuerySystemInformation` + `SuspendThread` / `ResumeThread` | 操作時 1回のみ |
+| Col 4 (`❚❚`) 停止・再開 | `Type 0` (`audiodg` / `lsass`) | `NtSuspendProcess` / `NtResumeProcess` | 操作時 1回のみ |
 | Col 4 (`❚❚`) 停止・再開 | `Type 1〜5` | `SuspendThread` / `ResumeThread` | 操作時 1回のみ |
 | `Type 0` 解除・終了時 | `Type 0` (`audiodg` / `lsass`) | 全コア復元 + Boost有効 + 優先度復元（`audiodg`: `NORMAL`/`+2`、`lsass`: 記録値） | 解除・終了時 1回のみ |
 

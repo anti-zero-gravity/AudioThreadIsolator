@@ -1221,90 +1221,52 @@ bool ThreadIsolator::ToggleSuspendAudioThread(size_t index, DWORD tid) {
   if (!rule.isRunning)
     return false;
 
-  // audiodg.exe 専用: プロセス全体を NtSuspendProcess / NtResumeProcess
-  // で一時停止・再開
-  if (IsAudioDgProcess(rule.processName)) {
+  // AppType: 0 (audiodg.exe / lsass.exe) 専用: プロセス全体を NtSuspendProcess /
+  // NtResumeProcess で一時停止・再開
+  if (IsType0Process(rule.processName)) {
     if (rule.activePid == 0)
       return false;
+    EnableDebugPrivilegeOnce();
     HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, rule.activePid);
     if (!hProc) {
       char errBuf[128];
       snprintf(
           errBuf, sizeof(errBuf),
-          "Failed to OpenProcess(PID=%lu) for audiodg suspend/resume: err=%lu",
+          "Failed to OpenProcess(PID=%lu) for Type0 suspend/resume: err=%lu",
           rule.activePid, GetLastError());
       LogDebug(errBuf);
       return false;
     }
+    bool ok = false;
     if (!rule.isAudioThreadSuspended) {
-      if (NtSuspendProcessHelper(hProc) >= 0) {
+      LONG st = NtSuspendProcessHelper(hProc);
+      if (st >= 0) {
         rule.isAudioThreadSuspended = true;
-        LogDebug("Suspended audiodg.exe Process (NtSuspendProcess)");
+        ok = true;
+        LogDebug("Suspended Type0 Process (NtSuspendProcess)");
+      } else {
+        char errBuf[128];
+        snprintf(errBuf, sizeof(errBuf),
+                 "NtSuspendProcess(PID=%lu) failed: status=0x%08lX",
+                 rule.activePid, static_cast<unsigned long>(st));
+        LogDebug(errBuf);
       }
     } else {
-      if (NtResumeProcessHelper(hProc) >= 0) {
+      LONG st = NtResumeProcessHelper(hProc);
+      if (st >= 0) {
         rule.isAudioThreadSuspended = false;
-        LogDebug("Resumed audiodg.exe Process (NtResumeProcess)");
+        ok = true;
+        LogDebug("Resumed Type0 Process (NtResumeProcess)");
+      } else {
+        char errBuf[128];
+        snprintf(errBuf, sizeof(errBuf),
+                 "NtResumeProcess(PID=%lu) failed: status=0x%08lX",
+                 rule.activePid, static_cast<unsigned long>(st));
+        LogDebug(errBuf);
       }
     }
     CloseHandle(hProc);
-    return true;
-  }
-
-  // lsass.exe 専用: 累計 ContextSwitches 最上位スレッド 1 本のみを
-  // SuspendThread / ResumeThread で一時停止・再開
-  if (IsLsassProcess(rule.processName)) {
-    if (rule.activePid == 0)
-      return false;
-    if (!rule.suspendedAudioTids.empty()) {
-      ResumeAudioThreadIfSuspended(rule);
-      LogDebug("Resumed lsass.exe top ContextSwitches thread (ResumeThread)");
-      return true;
-    }
-    DWORD bestTid = 0;
-    ULONG bestCtxSw = 0;
-    bool foundAny = false;
-    WalkSystemProcessThreads(
-        rule.activePid,
-        [&](DWORD curTid, const SYSTEM_THREAD_INFORMATION_RAW &th) {
-          if (curTid == 0)
-            return;
-          if (!foundAny || th.ContextSwitches > bestCtxSw) {
-            foundAny = true;
-            bestCtxSw = th.ContextSwitches;
-            bestTid = curTid;
-          }
-        });
-    if (bestTid == 0)
-      return false;
-    HANDLE hTop = OpenThread(THREAD_SUSPEND_RESUME, FALSE, bestTid);
-    if (!hTop) {
-      char errBuf[160];
-      snprintf(errBuf, sizeof(errBuf),
-               "Failed to OpenThread(TID=%lu) for lsass suspend: err=%lu",
-               bestTid, GetLastError());
-      LogDebug(errBuf);
-      return false;
-    }
-    DWORD prevCount = SuspendThread(hTop);
-    DWORD susErr = GetLastError();
-    CloseHandle(hTop);
-    char logBuf[160];
-    if (prevCount == static_cast<DWORD>(-1)) {
-      snprintf(logBuf, sizeof(logBuf),
-               "Failed to SuspendThread lsass TID=%lu: err=%lu", bestTid,
-               susErr);
-      LogDebug(logBuf);
-      return false;
-    }
-    rule.suspendedAudioTids.insert(bestTid);
-    rule.isAudioThreadSuspended = true;
-    snprintf(logBuf, sizeof(logBuf),
-             "Suspended lsass.exe top ContextSwitches thread: TID=%lu "
-             "(CtxSw=%lu, prevCount=%lu)",
-             bestTid, bestCtxSw, prevCount);
-    LogDebug(logBuf);
-    return true;
+    return ok;
   }
 
   DWORD targetTid = (tid != 0) ? tid : rule.activeAudioTid;
@@ -1773,13 +1735,13 @@ void ThreadIsolator::RecordLsassOrigThreadPrioLocked(DWORD pid, DWORD tid) {
 
 // Suspend 中オーディオスレッドの安全な Resume
 void ThreadIsolator::ResumeAudioThreadIfSuspended(ProcessRule &rule) {
-  if (IsAudioDgProcess(rule.processName)) {
+  if (IsType0Process(rule.processName)) {
     if (rule.isAudioThreadSuspended && rule.activePid != 0) {
       HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, rule.activePid);
       if (hProc) {
         NtResumeProcessHelper(hProc);
         CloseHandle(hProc);
-        LogDebug("Resumed audiodg.exe Process (NtResumeProcess)");
+        LogDebug("Resumed Type0 Process (NtResumeProcess)");
       }
       rule.isAudioThreadSuspended = false;
     }
@@ -2774,6 +2736,9 @@ bool ThreadIsolator::ScanAndIsolate() {
       if (hFirstProc) {
         if (DetectChromiumExe(hFirstProc)) {
           rule.appType = 2; // Chromium 系
+          if (rule.cyclesDelta <= 0.0) {
+            rule.cyclesDelta = 10.0;
+          }
         }
         CloseHandle(hFirstProc);
       }
@@ -5017,6 +4982,8 @@ void ThreadIsolator::NormalizeSpecialRule(ProcessRule &rule) {
     rule.appType = 5;
   } else if (IsType0Process(rule.processName)) {
     rule.appType = 0;
+  } else if (rule.appType == 2 && rule.cyclesDelta <= 0.0) {
+    rule.cyclesDelta = 10.0;
   }
 
   size_t slotCount = GetRuleSlotCount(rule);

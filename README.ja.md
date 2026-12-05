@@ -1,4 +1,4 @@
-[English](README.md) | [日本語](README.ja.md)
+い[English](README.md) | [日本語](README.ja.md)
 
 ---
 
@@ -115,13 +115,14 @@ ATI のデフォルト設定では、登録されたアプリの起動を検知�
 - **`audiodg.exe`（Windows オーディオエンジン）**:
   - 上記の MMCSS `Tasks\Audio` 無効化（`"Dummy"`）と ATI の管理者権限起動を行った上で、専用コア（例 `#3`）＋ **`Idle 1`** に固定する設定が定番ベースラインです。
 - **`lsass.exe`（ローカル セキュリティ機関のアタッチ手順と退避設定）**:
-  - **考案元と制御方式の違い**: 本機能は ATI 作者独自の発案ではなく、[Boost your SQ - kill lsass.exe! (JPLAY Forum)](https://jplay.eu/forum/index.php?/topic/6358-boost-your-sq-kill-lsassexe/) がオリジナルです。オリジナルが `lsass.exe` を強制終了する手法であるのに対し、ATI では `lsass.exe`（`AppType: 0`）にアタッチし、Col 8（`Audio`）に**オーディオ専用コア# 以外の通常コア**（例: `#0,1` 等）を指定して退避させ、優先度を落とす（例: `Idle 1`）方式を採っています（Col 4 `❚❚` は累計コンテキストスイッチ数最上位の 1 スレッドのみを一時停止）。
+  - **考案元と制御方式の違い**: 本機能は ATI 作者独自の発案ではなく、[Boost your SQ - kill lsass.exe! (JPLAY Forum)](https://jplay.eu/forum/index.php?/topic/6358-boost-your-sq-kill-lsassexe/) がオリジナルです。オリジナルが `lsass.exe` を強制終了する手法であるのに対し、ATI では `lsass.exe`（`AppType: 0`）にアタッチし、Col 8（`Audio`）に**オーディオ専用コア# 以外の通常コア**（例: `#0,1` 等）を指定して退避させ、優先度を落とす（例: `Idle 1`）方式を採っています。
+  - **一時停止（Col 4 `❚❚`）を使った音質検証実験**: `audiodg.exe` と同様に `NtSuspendProcess` でプロセス全体を一時停止できます。Process Explorer（`procexp64`）上では `Suspended` 表示にはなりませんが、実際には停止しており、一時停止中は右クリックメニュー等の LSA 問い合わせ操作が止まる一方、再生中に `lsass.exe` を完全停止させた状態での音質比較実験に利用できます（検証後は再度 `❚❚` で再開）。
   - **アタッチ事前手順（`Need Admin` 解消）**: Windows 11 等では既定で LSA 保護（PPL）が有効なため、管理者起動でもそのままでは `Need Admin` になります。
     1. **レジストリ確認**: `reg query HKLM\SYSTEM\CurrentControlSet\Control\Lsa /v RunAsPPL`（および `RunAsPPLBoot`）が `0x1` / `0x2` の場合、またはイベントログ（システム・`Wininit` ID `12`）に保護起動の記録がある場合は PPL が有効です。
     2. **UI からの解除**: 「Windows セキュリティ」→「デバイス セキュリティ」→「コア分離」を開き、**「ローカル セキュリティ機関の保護」** を **「オフ」** にして OS を再起動します。
     3. **再起動後に「オン」へ戻る場合**: `gpedit.msc`（コンピューターの構成 → 管理用テンプレート → システム → ローカル セキュリティ機関 →「追加の LSA 保護として実行するように LSASS を構成する」を **「無効」**）およびレジストリ `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` の `RunAsPPL` / `RunAsPPLBoot`（＋ポリシーキー `HKLM\SOFTWARE\Policies\Microsoft\Windows\System` の `RunAsPPL`）を `0` に設定して再起動します（詳細・注意事項は [docs/spec_ja.md](docs/spec_ja.md) セクション 3 を参照）。
 - **Chromium 系ブラウザ（Vivaldi / Chrome / Edge 等）**:
-  - YouTube 等の Web 再生では、Audio Service プロセスを **`Idle`** クラスにし、オーディオスレッドを元優先度（`9〜10`）基準の **`Fixed 11`** 等に設定すると安定して動作します。
+  - YouTube 等の Web 再生では、Audio Service プロセスを **`Idle`** クラスにし、オーディオスレッドを元優先度（`9〜10`）基準の **`Fixed 11`** 等に設定すると安定して動作します（`AppType: 2` には兄弟スレッドによる不要な `125ms` 再サンプリングを防ぐため既定で `Delta:10` が自動設定されます）。
 - **Roon**:
   - Roon は複数のプロセス（`Roon.exe`, `RoonAppliance.exe`, `RoonServer.exe`, `RAATServer.exe`）で構成されています。
   - **サーバー PC（Roon Server / Core 側）**: 常駐させた ATI に `RoonAppliance.exe` を登録します。

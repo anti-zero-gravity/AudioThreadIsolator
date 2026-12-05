@@ -30,13 +30,13 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `SetProcessPriorityBoost` | PID | Once / Restore (1) | Tiny | Disable/restore dynamic boost on `Type 0` (`audiodg` / `lsass`) |
 | `QueryFullProcessImageNameA` | PID | Once (Initial) | Low | Resolve EXE path for initial Chromium check |
 | `NtQueryInformationProcess` | Child | Unresolved Only | Low | Read PEB to locate Chromium AudioService PID |
-| `NtSuspendProcess / Resume` | PID | Manual Only (1) | Low | Suspend/resume entire `audiodg.exe` process |
+| `NtSuspendProcess / Resume` | PID | Manual Only (1) | Low | Suspend/resume entire `Type 0` (`audiodg` / `lsass`) process |
 
 #### Runtime Cost & Behavior Notes (1.1)
 - **`CreateToolhelp32Snapshot` + `Process32First / Next`**: **0 calls (skipped)** when all rules are running (including `Type 2` with `audioServicePid != 0`), `UnlistedMask == 0`, and no forced rescan is requested. Excludes `PID <= 4`; triggers immediate rescan on rule termination, rule update, or manual restore.
 - **`NtQuerySystemInformation` (`SystemProcessInformation = 5`)**: Dumps OS-wide process/thread data to retrieve `WaitReason` and `ContextSwitches` (unavailable via `NtQueryInformationThread`) or act as PPL fallback. In standard environments it runs only in cases 1 & 2 below (**0 lifetime calls** for `Type 1, 2, 3, 5` and `RoonAppliance.exe`), and case 3 triggers only under PPL access restriction:
   1. **`RAATServer.exe` (`Type 4`)**: Polls once every 3.0s (`INI × 6`) only while unresolved to find `WaitReason == 4` (**0 calls** once isolated).
-  2. **`Type 0` (`audiodg.exe` / `lsass.exe`) `Dyn Pri` & `lsass` `❚❚` Lookup**: Called twice (`0s + ~3s`) on initial detection or priority change to query `Dyn Pri` of the top `ContextSwitches` thread (**0 calls** in steady state), plus once per `❚❚` click on `lsass.exe` to locate the top TID.
+  2. **`Type 0` (`audiodg.exe` / `lsass.exe`) `Dyn Pri`**: Called twice (`0s + ~3s`) on initial detection or priority change to query `Dyn Pri` of the top `ContextSwitches` thread (**0 calls** in steady state).
   3. **PPL-Protected Thread Enumeration Fallback**: If `OpenProcess(PROCESS_QUERY_INFORMATION)` is denied and `NtGetNextThread` fails (e.g., PPL-restricted `audiodg.exe`), falls back to `WalkSystemProcessThreads` to enumerate TIDs.
 - **`GetExitCodeProcess`**: Reads the kernel `EPROCESS` exit code directly instead of taking per-turn snapshots. Restricted strictly to running `PID > 4` entries registered in `m_config.rules`, preventing unrelated app or system exits from triggering `SNAPPROCESS`.
 - **`SetProcessInformation` (`ProcessPowerThrottling = 4`)**: Issued once on initial PID detection (**0 calls** in steady state). Kernel inheritance propagates HighQoS (1ms timer resolution, no throttling) to all child threads.
@@ -62,7 +62,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 
 #### Runtime Cost & Behavior Notes (1.2)
 - **`NtGetNextThread` + `NtQueryInformationThread` (`ThreadBasicInformation`)**: Enumerates only the `N` threads inside the target PID in 1 pass, collecting both `TID` and `AffinityMask` (passed via `knownAffinity` to `ApplyAudioThreadSettings` / `EvacuateNormalThreadSettings` to suppress duplicate syscalls; unused `Type 2` TEB query removed). Falls back to `GetThreadId` on query failure or cleanup.
-- **Steady-State `OpenThread` Reduction**: Once isolated, `Type 1, 3, 4, 5` skip normal threads (opening only 1-2 fixed audio TIDs), and `Type 2` skips `flag=1` siblings plus cache-verified `alreadyEvacuated` normal threads.
+- **Steady-State `OpenThread` Reduction**: Once isolated, `Type 1, 3, 4, 5` skip normal threads (opening only 1-2 fixed audio TIDs), while `Type 2` skips the `flag=1` parent control thread during cycle profiling and skips re-opening cache-verified `alreadyEvacuated` normal threads during eviction maintenance.
 - **32KB Call Stack Walk (`ReadProcessMemory`, etc.)**: Runs **once in lifetime** per uninspected thread (`inspectedTids`) exceeding the `Cycles Delta` threshold to identify audio DLLs (`audioses.dll`, `asio`, `roonmedia.dll`, `ws2_32.dll`, etc.). **0 calls** after isolation and for `Type 0, 2`, and `RAATServer`.
 
 ---
@@ -108,7 +108,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `INI × 6` | Every 3.0s | `Type 1, 3, 4, 5` | Steady monitoring after isolation (5 skips) |
 | `INI × 6` | Every 3.0s | `Type 1, 3, 5` | `Standby 3..1` search (sleep after 3 misses) |
 | `INI × 6` | Every 3.0s | `Type 4` (`RAATServer`) | `WaitReason == 4` search while unresolved |
-| `INI × 3` | For 1.5s | `Type 1, 3, 4, 5` | 3-tick fast verify right after identification |
+| `INI × 3` | 1.0s Grace | `Type 1, 3, 4, 5` | 3-pass fast verify (identify tick + 2 grace ticks) |
 | `INI × 1` | Every 500ms | All Types | Registered PID liveness (`GetExitCodeProcess`) |
 | `INI × 1` | Every 500ms | `Type 0` (`audiodg` / `lsass`) | Continuous monitoring (catch new TIDs fast) |
 | `INI × 1` | Every 500ms | `Type 2` (Chromium) | `Step 2` silence standby / playback maintain |
@@ -150,7 +150,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 
 - All listed APIs are **0 calls** when every registered rule is running (including `Type 2` `audioServicePid != 0`), `UnlistedMask == 0`, and no forced rescan is requested. `PID <= 4` (System Idle / System) is always excluded.
 - Immediate snapshot execution also triggers on initial startup (`!s_initialProcessScanDone`), rule add/update or manual un-bypass (`m_forceProcessSnapshot`), and registered rule PID exit without waiting for `INI × 10`.
-- With `UnlistedMask` enabled, newly discovered PIDs are evacuated at **max 1 process per tick**.
+- With `UnlistedMask` enabled, newly discovered PIDs are evacuated at **max 1 process per tick** (refreshing the snapshot on consecutive ticks while pending PIDs remain, then returning to `INI × 10`).
 - `Type 2` (Chromium) runs its first PEB scan immediately upon detection (`!chromiumScanAttempted`) without waiting for `INI × 10`, initializes non-audio children via 1 direct `SetProcessAffinityMask` (no `Get`), and stops PEB scans (**0 calls**) once `audio.mojom.AudioService` is found.
 
 ---
@@ -183,10 +183,10 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 
 ---
 
-### 3.3 `INI × 3` Period (For 1.5s: 3-Tick Fast Verification Right After Identification)
+### 3.3 `INI × 3` Pass Period (Identify Tick + 2 Grace Ticks: 3-Pass Fast Verification)
 
-- For **3 ticks (1.5s)** immediately after `Type 1, 3, 4, 5` identifies an audio thread—or **2 ticks (1.0s)** right after UI setting edits—the 3s steady gate is bypassed to run the same `3.2 Steady` pass on every `INI` tick (500ms).
-- After 3 ticks, it transitions automatically into `3.2` (`INI × 6`: 3.0s interval; note when `INI = 1000ms`, the 3.0s gate itself equals `INI × 3`).
+- Immediately after `Type 1, 3, 4, 5` identifies an audio thread (`WakeUpSteadyRule(rule, 2)`: 1 identification pass + 2 grace ticks = 3 passes total over 1.0s)—or for **2 ticks (1.0s)** right after UI setting edits—the 3s steady gate is bypassed to run the same `3.2 Steady` pass on every `INI` tick (500ms).
+- Once the grace ticks elapse, it transitions automatically into `3.2` (`INI × 6`: 3.0s interval; note when `INI = 1000ms`, the 3.0s gate itself equals `INI × 3`).
 
 ---
 
@@ -200,8 +200,8 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `OpenProcess` | ▲ Reg PIDs | ● 2 | ● 2 | ● 2 | ● 2 |
 | `GetProcessAffinityMask` | - | ● 1 | ● 1 | ▲ 1st Only | ▲ 1st Only |
 | `SetProcessAffinityMask` | - | ▲ Diff | ▲ Diff | ▲ 1st Only | ▲ 1st Only |
-| `GetPriorityClass` | - | ● 1 | ▲ Active 1 | ▲ Browser Ex | ▲ 1+ Isolated |
-| `SetPriorityClass` | - | ▲ Diff | ▲ Diff | ▲ Diff | ▲ Diff |
+| `GetPriorityClass` | - | ● 1 | ▲ Active 1 | - | ▲ 1+ Isolated |
+| `SetPriorityClass` | - | ▲ Diff | ▲ Diff | - | ▲ Diff |
 | `SetProcessPriorityBoost` | - | ▲ 1st Only | - | - | - |
 | `OpenThread` | - | ▲ New TID | ▲ Cand/Fixed | ● N | ● N |
 | `CloseHandle` | ▲ Reg PIDs | ● N+2+ | ▲ Cand+N+2 | ● 2N+2 | ● 2N+2 |
@@ -218,23 +218,22 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 
 - **Liveness Pass (`!shouldScanProcesses`)**: `OpenProcess(QUERY_LIMITED)` + `GetExitCodeProcess` + `CloseHandle` run strictly on active `PID > 4` entries in `m_config.rules` (**0 calls** on ticks running `SNAPPROCESS`).
 - **`Type 0` (`audiodg.exe` / `lsass.exe`)**: Existing TIDs are skipped via `m_audioDgAppliedTids`, keeping `OpenThread` at **0 calls** unless new TIDs appear (Col 2 unattached keeps priority APIs at **0 calls** even on new TIDs; for `lsass.exe` only, `GetThreadPriority` records each TID's original priority once prior to first modification). Where PPL blocks `OpenProcess(PROCESS_QUERY_INFORMATION)`, enumeration falls back to `NtQuerySystemInformation(5)`.
-- **`Type 2` (`Step 2`)**: `flag == 1` (parent dispatch) and cache-matched `alreadyEvacuated` threads are skipped prior to `OpenThread`, keeping `OpenThread` and `QueryThreadCycleTime` at **0 calls** except for active `flag = 0` candidates and `flag = 2`.
-- **`Type 1, 3, 4, 5` Search, Sleep & Exceptions**:
-  - Once identified, they transition through 3.3 (3 ticks) into 3.2 (`INI × 6`), dropping all per-type columns above to **0 calls**.
+- **`Type 2` (`Step 2`)**: The `flag == 1` parent control thread is permanently excluded from cycle profiling (**0** `OpenThread` calls), while `flag == 0` candidates and `flag == 2` are measured via `QueryThreadCycleTime` (using default `Delta:10` = `10.0 M/s` to avoid unnecessary `Step 3` bursts from sibling IPC threads); in the eviction maintenance pass, cache-matched `alreadyEvacuated` threads skip `OpenThread`.
+- **`Type 1, 3, 4, 5` Search & Sleep**:
+  - Once identified, they transition through 3.3 (2 grace ticks / 3 passes total) into 3.2 (`INI × 6`), dropping all per-type columns above to **0 calls**.
   - `QueryThreadCycleTime` and `GetThreadPriority` stay at **0 calls** during `Standby 3..1` wait ticks, `sleeping...`, and `RAATServer` searches (bulk `GetThreadPriority` runs only in `Type 3` DAW and `Type 5` searches).
-  - Even during `Type 1, 3, 4` search, non-`Idle` rules whose names contain `chrome`, `vivaldi`, `edge`, `brave`, or `opera` invoke `GetPriorityClass` each tick to keep priority at Normal.
 
 ---
 
 ### 3.5 `INI / 4` Tier (Every 125ms × 3: `Type 2` Chromium High-Speed Sampling)
 
-| Invoked API | `Type 2` (Tick 1-2) | `Type 2` (Tick 3 Final) | `Type 0, 1, 3, 4, 5` |
+| Invoked API | `Type 2` (Tick 1-2) | `Type 2` (Tick 3 Final) | Other Active / Liveness |
 | :--- | :---: | :---: | :---: |
-| `NtGetNextThread` | ● N | ● N | - |
-| `NtQueryInformationThread` | ● N | ● N | - |
-| `OpenProcess` | ● 2 | ● 2 | - |
-| `OpenThread` | ● Cand/Unevict | ● Cand/Unevict | - |
-| `CloseHandle` | ● Cand+N+2 | ● Cand+N+2 | - |
+| `NtGetNextThread` | ● N | ● N | ▲ Active Rules |
+| `NtQueryInformationThread` | ● N | ● N | ▲ Active Rules |
+| `OpenProcess` | ● 2 | ● 2 | ▲ Reg/Active PIDs |
+| `OpenThread` | ● Cand/Unevict | ● Cand/Unevict | ▲ Active Rules |
+| `CloseHandle` | ● Cand+N+2 | ● Cand+N+2 | ▲ Reg/Active PIDs |
 | `QueryThreadCycleTime` | ● Cand TIDs | ● Cand TIDs | - |
 | `SetThreadAffinityMask` | - | ● Win+Unevict | - |
 | `SetThreadIdealProcessor` | - | ● Winner 1 | - |
@@ -243,8 +242,8 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | `NtSetInformationThread` | - | ▲ Fixed Diff | - |
 | `SetThreadPriorityBoost` | - | ● Winner 1 | - |
 
-- Triggered during `Type 2` `Step 2` when `Delta >= threshold`, running 3 times at 125ms (375ms total), crowning the highest cumulative Delta thread as `flag = 2`, and returning to `INI × 1` (500ms).
-- Threads dropping to `Delta == 0` are marked (`-1`), while `flag = 1` siblings and cache-matched `alreadyEvacuated` threads are skipped (**0** `OpenThread` calls).
+- Triggered during `Type 2` `Step 2` when a `flag == 0` thread reaches `Delta >= threshold` (default `Delta:10` = `10.0 M/s`), running 3 times at 125ms (375ms total), crowning the highest cumulative Delta thread as `flag = 2`, and returning to `INI × 1` (500ms).
+- Threads dropping to `Delta == 0` are marked (`-1`) and skipped on remaining ticks, `flag = 1` (parent control thread) is excluded from candidates, and cache-matched `alreadyEvacuated` threads skip `OpenThread` in the eviction maintenance pass.
 - **Behavior of Other Rules During Acceleration**: Because `TIMER_POLLING_ID` itself temporarily speeds up to `INI / 4` (125ms), other active rules and `GetExitCodeProcess` liveness checks also tick 3 times at 125ms intervals during those 375ms.
 
 ---
@@ -261,8 +260,7 @@ This technical reference documents all Win32 and NT Native APIs invoked by ATI f
 | Actual `Dyn Pri` Check | `Type 1..5` | `NtQueryThread` + `GetThreadPriority` | Twice (0s + ~3s) |
 | Picker Priority Change | All `Type 0..5` | `SetPriorityClass` / `SetThreadPriority` / `NtSet` | Once per Action |
 | Picker Unattach Reset | All `Type 0..5` | *(None: preserves OS priority, stops tracking)* | 0 calls |
-| Col 4 (`❚❚`) Suspend/Resume | `Type 0` (`audiodg`) | `NtSuspendProcess` / `NtResumeProcess` | Once per Action |
-| Col 4 (`❚❚`) Suspend/Resume | `Type 0` (`lsass`) | `NtQuerySystemInformation` + `SuspendThread` / `ResumeThread` | Once per Action |
+| Col 4 (`❚❚`) Suspend/Resume | `Type 0` (`audiodg` / `lsass`) | `NtSuspendProcess` / `NtResumeProcess` | Once per Action |
 | Col 4 (`❚❚`) Suspend/Resume | `Type 1..5` | `SuspendThread` / `ResumeThread` | Once per Action |
 | `Type 0` Release / Exit | `Type 0` (`audiodg` / `lsass`) | Restore All Cores + Boost ON + Restore Priority (`audiodg`: `NORMAL`/`+2`, `lsass`: recorded) | Once on Release/Exit |
 
